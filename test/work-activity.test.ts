@@ -245,6 +245,15 @@ test('automatic review and delivery, delivery issues, and human acceptance use d
   assert.equal(activity(automatic.task.id), 'working');
   assertCounts(2, 0, 0);
 
+  for (const result of [human, automatic]) {
+    store.managerDeliver(
+      `deliver:${result.resultId}`,
+      bot.id,
+      manager.requestedSessionId,
+      `call:${result.resultId}`,
+      { taskId: result.task.id, resultId: result.resultId, text: '已回读成果。' },
+    );
+  }
   assert.equal(store.managerDeliveryUncertain(human.eventId), true);
   assert.equal(store.managerDeliveryUncertain(fixture.eventId), true);
   assert.equal(activity(human.task.id), 'attention');

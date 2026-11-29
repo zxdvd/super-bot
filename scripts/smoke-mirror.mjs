@@ -16,7 +16,7 @@ import {
 } from 'node:fs/promises';
 import { request } from 'node:http';
 import { join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { build } from 'esbuild';
 import { authenticateHost } from './host-client.mjs';
@@ -362,16 +362,34 @@ async function chatWork(host, bot) {
   assert.equal(detail.run.state, 'settled');
   assert.equal(detail.result.humanAcceptedAt, null);
   assert.equal(detail.result.evidence.length, 1);
-  const session = await wait(async () => {
+  const { session, delivered } = await wait(async () => {
     const current = await probe(host, 'inspect-session', bot.managerId);
+    const delivered = await call(host, 'task.detail', { id: task.id, sessionId: bot.managerId });
     return (
       current.status === 'idle' &&
-      current.assistantTexts.some((text) => text.includes('等待你确认')) &&
-      current
+      delivered.chatDelivery?.state === 'delivered' &&
+      delivered.deliveredResult?.id === detail.result.id &&
+      current.assistantTexts.some((text) => text.includes('等待你确认')) && {
+        session: current,
+        delivered,
+      }
     );
   }, 'persisted reply in the original native chat');
   assert.ok(session.executedTools.includes('super_bot_manage'));
-  return detail;
+  const receipts = delivered.events.filter(
+    (event) =>
+      event.kind === 'manager.delivered' && JSON.parse(event.data).resultId === detail.result.id,
+  );
+  assert.equal(receipts.length, 1);
+  const { sessionId, turn, endSeq, messageId } = JSON.parse(receipts[0].data);
+  assert.equal(sessionId, bot.managerId);
+  const { deliveries } = await call(host, 'chat.delivery', { sessionId, turn, endSeq, messageId });
+  assert.deepEqual(
+    deliveries.map((entry) => [entry.taskId, entry.resultId]),
+    [[task.id, detail.result.id]],
+  );
+  assert.equal(deliveries[0].nativeDelivery, true);
+  return delivered;
 }
 const catalog = (host) => call(host, 'mirror.catalog');
 const list = (host, owner, botId, extra = {}) =>
@@ -573,6 +591,44 @@ try {
   } else if (process.env.SUPER_BOT_TEST_BOT_LOCATION === '1') {
     const { smokeBotLocation } = await import('./smoke-bot-location.mjs');
     await smokeBotLocation({ configure, launch, call, makeBot });
+  } else if (process.env.SUPER_BOT_TEST_NATIVE_DELIVERY === '1') {
+    const { SUPER_BOT_TEST_PLAYWRIGHT: playwright, SUPER_BOT_TEST_BROWSER: executablePath } =
+      process.env;
+    assert.ok(
+      playwright && executablePath,
+      'Set absolute paths to Playwright and a Chromium browser.',
+    );
+    const { chromium } = await import(pathToFileURL(playwright).href);
+    const browser = await chromium.launch({
+      executablePath,
+      env: { PATH: process.env.PATH, HOME: shellHome, TMPDIR: tmp },
+    });
+    try {
+      await configure('web', { hmr: false, managerWakesPerHour: 1 });
+      const host = await launch('web', 'first');
+      const { smokeDeliveryReceipt } = await import('./smoke-delivery-receipt.mjs');
+      await smokeDeliveryReceipt(host, browser, async (eventId) => {
+        await stop('web');
+        const { DatabaseSync } = await import('node:sqlite');
+        const db = new DatabaseSync(ledger('web'));
+        try {
+          db.prepare(
+            `DELETE FROM events WHERE kind='manager.delivered' AND json_extract(data,'$.eventId')=?`,
+          ).run(eventId);
+          db.prepare('DELETE FROM requests WHERE id=?').run(`manager-delivered:${eventId}`);
+          // Simulate a crash after native persistence but before the ledger commit. The first browser
+          // query may recover the exact reply even when background recovery has not selected the row.
+          db.prepare(
+            `UPDATE outbox SET state='pending',payload=json_set(json_remove(payload,'$.chatDelivery'),'$.nextAttemptAt',?) WHERE id=?`,
+          ).run(Date.now() + 120000, eventId);
+        } finally {
+          db.close();
+        }
+        return launch('web', 'before-receipt-restart');
+      });
+    } finally {
+      await browser.close();
+    }
   } else if (process.env.SUPER_BOT_TEST_CHAT_LINKS === '1') {
     const { smokeChatResultLinks } = await import('./smoke-chat-result-links.mjs');
     await smokeChatResultLinks({ base, configure, launch, stop, rpc, call, makeBot, probe, wait });

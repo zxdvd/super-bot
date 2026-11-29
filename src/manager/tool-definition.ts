@@ -254,7 +254,7 @@ export const MANAGER_TOOL = {
       text: {
         type: 'string',
         description:
-          'Delivery message, or the exact convention to remember from the current user message for memory-save-convention.',
+          'For deliver, a short outcome and any needed owner decision. Leave result, file and registered review URLs out. For memory-save-convention, the exact convention from the current user message.',
       },
       dispatch: { type: 'boolean' },
       taskId: { type: 'string' },

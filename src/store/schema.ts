@@ -55,6 +55,11 @@ function migrateLedger(db: DatabaseSync, fromVersion: number): void {
       CREATE TABLE IF NOT EXISTS attentions (id TEXT PRIMARY KEY, taskId TEXT NOT NULL REFERENCES tasks(id), kind TEXT NOT NULL, question TEXT NOT NULL, taskRevision INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'open', createdAt INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS attentions_task_state ON attentions(taskId,state);
       CREATE TABLE IF NOT EXISTS outbox (id TEXT PRIMARY KEY, kind TEXT NOT NULL, taskId TEXT REFERENCES tasks(id), payload TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, createdAt INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS outbox_native_delivery_receipt ON outbox(json_extract(payload,'$.botId'))
+        WHERE kind='manager.notify' AND state IN ('pending','sending','entered','unknown')
+          AND json_extract(payload,'$.nativeDelivery')=1;
+      CREATE INDEX IF NOT EXISTS outbox_feishu_delivery_due ON outbox(createdAt,id)
+        WHERE kind='feishu.delivery' AND state IN ('pending','sending');
       CREATE TABLE IF NOT EXISTS bindings (
         id TEXT PRIMARY KEY, taskId TEXT NOT NULL REFERENCES tasks(id), generation INTEGER NOT NULL,
         taskRevision INTEGER NOT NULL, requestedSessionId TEXT NOT NULL UNIQUE, sessionId TEXT,

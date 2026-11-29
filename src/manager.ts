@@ -5,7 +5,7 @@ import type { ToolRunContext } from '@deepseek-ai/dsh-tools';
 import type {} from '@deepseek-ai/dsh-api-session-controller';
 import type {} from '@deepseek-ai/dsh-system-prompt';
 import { createUserMessage, type UserMessage } from '@deepseek-ai/dsh-llm';
-import type { Session, SessionEvent, SessionStore } from '@deepseek-ai/dsh-session';
+import type { Session, SessionEvent } from '@deepseek-ai/dsh-session';
 import type {} from '@deepseek-ai/dsh-session-persistence';
 import { SessionId } from '@deepseek-ai/dsh-session/types';
 import { mkdir, realpath } from 'node:fs/promises';
@@ -20,6 +20,7 @@ import {
   type ChatSource,
   type ManagerBinding,
   type ManagerEvent,
+  type NotificationReceiptStart,
   type NewBot,
   type Bot,
   type Task,
@@ -62,6 +63,13 @@ import { nameAutomaticSession } from './sidebar.ts';
 import { MANAGER_NATIVE_TOOLS, managerNoWait } from './manager-tools.ts';
 import { ManagerNativeTurn } from './manager-native-turn.ts';
 import {
+  flushNotificationReceipts,
+  indexNotificationReceipts,
+  isReceiptSeq,
+  NotificationReceiptTurn,
+  readNotificationReceipts,
+} from './manager-notification-receipts.ts';
+import {
   parseWorkdirRequest,
   workdirPolicy,
   workdirSummary,
@@ -87,6 +95,8 @@ import {
 import { clarificationOptions } from './manager/clarification.ts';
 import { managerPrompt } from './manager/guidance.ts';
 import { MANAGER_TOOL } from './manager/tool-definition.ts';
+
+type ChatDeliveryTurn = { turn: number; endSeq: number; messageId: string };
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -230,6 +240,7 @@ export class Managers {
   private ownerSources = new Map<string, OwnerSource>();
   private mixedOwnerTurns = new Set<string>();
   private turnStartSeqs = new Map<string, number>();
+  private receiptTurns = new Map<Session, NotificationReceiptTurn>();
   private retainedOwnerInputs = new Map<string, Set<string>>();
   private scopes = new Map<
     string,
@@ -281,10 +292,54 @@ export class Managers {
     return blockers;
   }
 
-  async waitForChatDelivery(sessionId: string): Promise<void> {
+  async waitForChatDelivery(sessionId: string, expected?: ChatDeliveryTurn): Promise<void> {
     // Listeners on the same native turn/end may run in either order.
     await Promise.resolve();
-    await this.finishing.get(sessionId);
+    let pending = this.finishing.get(sessionId);
+    while (pending) {
+      await pending.catch(() => {});
+      pending = this.finishing.get(sessionId);
+    }
+    if (!expected || this.closed || this.nativeTurns.get(sessionId) === expected.turn) return;
+    const manager = this.store.managerForSession(sessionId);
+    if (!manager || manager.state !== 'ready') return;
+    const candidates = this.store.pendingNativeDeliveryReceipts(
+      manager,
+      expected.turn,
+      expected.endSeq,
+    );
+    if (candidates.length) {
+      await this.recoverDelivery(sessionId, candidates, expected).catch(() => {
+        /* The periodic recovery retains unresolved evidence. */
+      });
+    }
+  }
+
+  private recoverDelivery(
+    sessionId: string,
+    selected: ManagerEvent[],
+    expected?: ChatDeliveryTurn,
+  ): Promise<void> {
+    const done = Promise.resolve(this.finishing.get(sessionId))
+      .catch(() => {})
+      .then(() => {
+        const active = selected.flatMap(({ id }) => {
+          const event = this.store.managerEvent(id);
+          return event && !['done', 'handled', 'superseded'].includes(event.state) ? [event] : [];
+        });
+        return this.reconcileDelivery(
+          { id: SessionId(sessionId) } as Session,
+          false,
+          active,
+          undefined,
+          expected,
+        );
+      })
+      .finally(() => {
+        if (this.finishing.get(sessionId) === done) this.finishing.delete(sessionId);
+      });
+    this.finishing.set(sessionId, done);
+    return done;
   }
 
   private authority(sessionId: string, id?: string): ManagerBinding {
@@ -1918,6 +1973,9 @@ export class Managers {
                 humanAcceptanceRequired,
                 botReviewPending:
                   current.task.lifecycle === 'review' && !current.task.managerReviewed,
+                ...(!this.store.usesNativeResultDelivery(result.id)
+                  ? { historicalDelivery: true }
+                  : {}),
                 ...(current.deliveredResult?.id !== result.id
                   ? { artifacts: this.store.reportedDeliveryArtifacts(result.runId) }
                   : {}),
@@ -2007,24 +2065,34 @@ export class Managers {
       )
         throw new AppError('result-stale', '只能交付当前任务已报告、待确认或已完成的成果。');
       authorize();
-      const humanAcceptanceRequired = requiresHumanAcceptance(task),
-        links = deliveryLinks(
-          task.id,
-          resultId,
-          detail.result.evidence.map((file) => file.path),
+      const humanAcceptanceRequired = requiresHumanAcceptance(task);
+      const sessionId = agent.id;
+      if (!this.store.usesNativeResultDelivery(resultId)) {
+        if (!this.currentOwner(sessionId) || this.notificationTurns.has(sessionId))
+          throw new AppError('historical-result', '这份历史成果可通过详情打开。');
+        const resultLink = deliveryResultLink(
+          workUrl({ kind: 'result', taskId: task.id, resultId }),
+          this.webOrigin(),
         );
-      const resultLink = deliveryResultLink(links.workUrl, this.webOrigin());
+        return {
+          delivery: {
+            taskId: task.id,
+            resultId,
+            text,
+            humanAcceptanceRequired,
+            historicalDelivery: true,
+            markdown: `${text}\n\n${resultLink}`,
+          },
+        };
+      }
       const delivery = {
         taskId: task.id,
         resultId,
         text,
-        ...links,
         humanAcceptanceRequired,
-        resultLink,
-        markdown: `${text}\n\n${resultLink}`,
+        nativeDelivery: true,
       };
-      const sessionId = agent.id,
-        notice = this.notificationTurns.get(sessionId);
+      const notice = this.notificationTurns.get(sessionId);
       const taskNotice =
         notice &&
         notice.turn === this.nativeTurns.get(sessionId) &&
@@ -2041,6 +2109,8 @@ export class Managers {
           exec.rootCallId ?? exec.callId,
           delivery,
           initial ? { links: data.links, primaryLink: data.primaryLink } : undefined,
+          this.turnStartSeqs.get(sessionId),
+          this.nativeTurns.get(sessionId),
         ),
       };
     }
@@ -2169,6 +2239,7 @@ export class Managers {
       this.ownerSources.delete(agent.id);
       this.mixedOwnerTurns.delete(agent.id);
       this.turnStartSeqs.delete(agent.id);
+      this.receiptTurns.delete(agent.session);
       this.retainedOwnerInputs.delete(agent.id);
       this.nativeTurns.delete(agent.id);
     });
@@ -2177,6 +2248,9 @@ export class Managers {
       if (this.closed) return;
       const scope = this.scopes.get(_session.id);
       if (scope && scope.agent.session !== _session) return;
+      if (event.type === 'turn/start' && this.store.managerForSession(_session.id))
+        this.receiptTurns.set(_session, new NotificationReceiptTurn(event.seq));
+      this.receiptTurns.get(_session)?.observe(event);
       if (
         event.type === 'model/selection' ||
         event.type === 'working-directory/change' ||
@@ -2303,7 +2377,12 @@ export class Managers {
           manager.id === source.managerId
         ) {
           this.restoreDeliveryScope(_session.id, source.eventId, event.data.id);
-          this.store.managerEventEntered(source.eventId, event.data.id);
+          this.store.managerEventEntered(
+            source.eventId,
+            event.data.id,
+            false,
+            this.nativeTurns.get(_session.id),
+          );
           const eventRecord = this.store.managerEvent(source.eventId);
           if (
             eventRecord &&
@@ -2340,11 +2419,14 @@ export class Managers {
         }
       }
       if (event.type === 'turn/end' && this.store.managerForSession(_session.id)) {
+        const receiptEvents = this.receiptTurns.get(_session)?.evidence();
+        this.receiptTurns.delete(_session);
         const scope = this.deliveryScopes.get(_session.id),
           botId = this.store.managerForSession(_session.id)!.botId;
         const previous = this.finishing.get(_session.id) ?? Promise.resolve();
         const done = previous
-          .then(() => this.reconcileDelivery(_session))
+          .catch(() => {})
+          .then(() => this.reconcileDelivery(_session, true, undefined, receiptEvents))
           .catch(() => {
             if (!this.closed) {
               const manager = this.store.managerForSession(_session.id);
@@ -2468,98 +2550,94 @@ export class Managers {
       throw error;
     }
   }
-  /** Flush then read the native durable log. Live session/event and idle are not storage receipts. */
+  /** A witnessed live turn becomes evidence only after the native durability barrier. */
   private async reconcileDelivery(
     session: Session,
     flush = true,
     selected?: ManagerEvent[],
+    live?: readonly SessionEvent[],
+    expected?: ChatDeliveryTurn,
   ): Promise<void> {
-    const manager = this.authority(session.id),
-      notifications = selected ?? this.store.managerNotifications(manager.botId, 50);
-    if (!notifications.length) return;
-    // The Web client also augments Context.sessions; this adapter uses the Host SessionStore.
-    if (flush && !(await (this.ctx.sessions as unknown as SessionStore).flush(session)))
-      throw new AppError('delivery-unconfirmed', '原生会话没有持久化确认。');
-    const signal = AbortSignal.timeout(5000);
-    if (typeof this.ctx.sessionPersistence.stat === 'function') {
-      const snapshot = await this.ctx.sessionPersistence.stat(SessionId(session.id), { signal });
-      if ((snapshot?.sizeBytes ?? 0) > 32 * 1024 * 1024 || (snapshot?.eventCount ?? 0) > 100000)
-        throw new AppError(
-          'delivery-unconfirmed',
-          '会话日志超过自动核对上限，请人工核对；不会重复通知。',
-        );
-    }
-    const handle = await this.ctx.sessionPersistence.open(SessionId(session.id), 'read', {
-      signal,
+    const manager = this.authority(session.id);
+    let notifications = selected ?? this.store.managerNotifications(manager.botId, 50);
+    if (live?.length) {
+      // Also select exact tool-anchored rows that are older than the recent-notification window.
+      const targets = new Map(notifications.map((event) => [event.id, event]));
+      for (const event of this.store.managerDeliveryReceiptsForTurn(manager, live[0]!.seq))
+        targets.set(event.id, event);
+      for (const event of live) {
+        if (event.type !== 'user/message' || event.data.source.kind !== 'super-bot-manager')
+          continue;
+        const source = event.data.source;
+        if (
+          source.botId !== manager.botId ||
+          source.managerId !== manager.id ||
+          targets.has(source.eventId)
+        )
+          continue;
+        const notification = this.store.managerEvent(source.eventId);
+        if (notification && !['done', 'handled', 'superseded'].includes(notification.state))
+          targets.set(notification.id, notification);
+      }
+      notifications = [...targets.values()];
+    } else live = undefined;
+    const targets = notifications.flatMap((notification) => {
+      const payload = JSON.parse(notification.payload);
+      const historical = payload.deliveryOnly && !payload.nativeDelivery;
+      if (flush && historical) return [];
+      const attempt = payload.notificationReceiptStart as NotificationReceiptStart | undefined;
+      const attemptSeq =
+        attempt?.sessionId === session.id &&
+        attempt.managerId === manager.id &&
+        isReceiptSeq(attempt.seq)
+          ? attempt.seq
+          : undefined;
+      const toolSeq =
+        payload.deliverSessionId === session.id && isReceiptSeq(payload.receiptStartSeq)
+          ? (payload.receiptStartSeq as number)
+          : undefined;
+      const offset = historical
+        ? undefined
+        : toolSeq === undefined || (attemptSeq ?? -1) > toolSeq
+          ? attemptSeq
+          : toolSeq;
+      return [{ notification, payload, offset, toolSeq }];
     });
-    let events: readonly SessionEvent[];
-    try {
-      if (handle.header && handle.header.id !== session.id)
-        throw new AppError('delivery-unconfirmed', '持久会话身份不符。');
-      events = (await handle.read(0, 100001, { signal })).events;
-      if (events.length > 100000)
-        throw new AppError('delivery-unconfirmed', '会话日志超过自动核对上限，请人工核对。');
-      if (events.some((event, i) => event.seq !== i))
-        throw new AppError('delivery-unconfirmed', '持久日志不是连续完整前缀。');
-    } finally {
-      await handle.close();
+    if (!targets.length) return;
+    if (flush) await flushNotificationReceipts(this.ctx, session);
+    const liveIndex = live && indexNotificationReceipts(live, manager);
+    const offsets = new Set<number | undefined>();
+    if (!liveIndex) {
+      for (const { notification, payload, offset } of targets) {
+        // A pending retry with an exact completed prior attempt has no newer attempt to read.
+        if (
+          !payload.nativeDelivery ||
+          (offset !== undefined &&
+            !(notification.state === 'pending' && payload.deliveryAttemptEnd))
+        )
+          offsets.add(offset);
+      }
     }
+    const windows = offsets.size
+      ? await readNotificationReceipts(this.ctx, session.id, offsets)
+      : [];
     if (this.closed) return;
     this.authority(session.id, manager.id);
-    const inputs = new Map<string, { turn: number; seq: number; messageId: string }[]>();
-    const calls = new Map<string, number>();
-    const finals = new Map<number, SessionEvent<'assistant/message'>>(),
-      ends = new Map<number, SessionEvent<'turn/end'>>();
-    let turn: number | undefined;
-    const starts = new Set<number>(),
-      invalid = new Set<number>();
-    for (const event of events) {
-      if (event.type === 'turn/start') {
-        if (turn !== undefined) invalid.add(turn);
-        if (starts.has(event.data.turn)) invalid.add(event.data.turn);
-        starts.add(event.data.turn);
-        turn = event.data.turn;
-      }
-      if (
-        event.type === 'user/message' &&
-        event.surfaceOp === 'append' &&
-        turn !== undefined &&
-        event.data.source.kind === 'super-bot-manager'
-      ) {
-        const source = event.data.source;
-        if (source.botId === manager.botId && source.managerId === manager.id) {
-          const key = `${source.eventId}:${event.data.id}`,
-            matches = inputs.get(key) ?? [];
-          matches.push({ turn, seq: event.seq, messageId: event.data.id });
-          inputs.set(key, matches);
-        }
-      }
-      if (
-        event.type === 'tool/call' &&
-        event.data.name === 'super_bot_manage' &&
-        turn === event.data.turn
-      )
-        calls.set(event.data.callId, event.seq);
-      if (event.type === 'assistant/message') {
-        // Only the last, naturally stopped, visible model reply can be final. Tool chatter is not delivery.
-        const data = event.data;
-        if (turn === data.turn && finalAssistantText(event)) finals.set(data.turn, event);
-        else finals.delete(data.turn);
-      }
-      if (event.type === 'turn/end') {
-        if (turn === event.data.turn) ends.set(event.data.turn, event);
-        else invalid.add(event.data.turn);
-        turn = undefined;
-      }
-    }
-    for (const id of invalid) {
-      ends.delete(id);
-      finals.delete(id);
-    }
+    const indexed = new Map(
+      [...windows].map(([offset, events]) => [offset, indexNotificationReceipts(events, manager)]),
+    );
     const origin = this.webOrigin();
-    for (const notification of notifications) {
-      const payload = JSON.parse(notification.payload),
-        matches = inputs.get(`${notification.id}:${payload.messageId}`) ?? [];
+    for (const { notification, payload, offset, toolSeq } of targets) {
+      const index = liveIndex ?? indexed.get(offset);
+      if (!index) continue;
+      const { inputs, calls, finals, ends, starts, visible } = index;
+      if (
+        expected &&
+        (ends.get(expected.turn)?.seq !== expected.endSeq ||
+          finals.get(expected.turn)?.data.message.id !== expected.messageId)
+      )
+        continue;
+      const matches = inputs.get(`${notification.id}:${payload.messageId}`) ?? [];
       if (matches.length > 1) {
         this.store.managerEventUnknown(notification.id);
         continue;
@@ -2570,7 +2648,11 @@ export class Managers {
         this.store.managerEventEntered(notification.id, input.messageId, true);
       }
       let candidates: SessionEvent<'assistant/message'>[];
-      let delivery: { result: Result; cwd: string } | undefined;
+      let delivery: { result: Result; cwd: string; bindingId: string } | undefined;
+      let nativeAttempt:
+        | { turn: number; seq: number; callId: string; messageId?: never }
+        | { turn: number; seq: number; messageId: string; callId?: never }
+        | undefined;
       if (payload.deliveryOnly) {
         const { task, result, binding } = this.store.taskDetail(notification.taskId!);
         if (
@@ -2578,42 +2660,78 @@ export class Managers {
           !result ||
           !binding ||
           result.id !== payload.resultId ||
+          result.taskRevision !== task.taskRevision ||
+          (payload.deliverBindingId !== undefined && payload.deliverBindingId !== binding.id) ||
           task.taskRevision !== payload.taskRevision ||
           !['review', 'completed'].includes(task.lifecycle)
         ) {
           this.store.supersedeManagerDelivery(notification.id);
           continue;
         }
-        delivery = { result, cwd: binding.cwd };
-        const callId = payload.reviewCallId ?? payload.deliverCallId;
-        const callSession = payload.reviewSessionId ?? payload.deliverSessionId;
-        // The native tool call or the bound notification input locates the first eligible reply.
-        const after = (callSession === session.id ? calls.get(callId) : undefined) ?? input?.seq;
-        candidates = [...finals.values()].filter((event) => {
-          if (
-            after === undefined ? callId || event.time < notification.createdAt : event.seq <= after
-          )
-            return false;
-          const blocks = event.data.message.content
-            .filter((block) => block.type === 'text')
-            .map((block) => block.text);
-          const allowLegacy = !payload.exactResultLink;
-          return hasDeliveryLink(
-            blocks,
-            origin,
-            result.id,
-            task.id,
-            result.evidence.length,
-            allowLegacy,
-          );
-        });
+        delivery = { result, cwd: binding.cwd, bindingId: binding.id };
+        if (payload.nativeDelivery) {
+          const call = calls.get(payload.deliverCallId);
+          const sameToolTurn = call && toolSeq !== undefined && starts.get(call.turn) === toolSeq;
+          const prepared = typeof payload.deliveryText === 'string' && payload.deliveryText.trim();
+          if (input) nativeAttempt = input;
+          else if (prepared && sameToolTurn)
+            nativeAttempt = { ...call, callId: payload.deliverCallId };
+          if (!nativeAttempt) {
+            // A direct registration can be missing only on cold recovery or after its own live turn.
+            if ((!live || live[0]?.seq === toolSeq || input) && (toolSeq !== undefined || input))
+              this.store.managerDeliveryUncertain(notification.id);
+            continue;
+          }
+          const final = finals.get(nativeAttempt.turn);
+          const sameTurnRegistration = sameToolTurn && call.turn === nativeAttempt.turn;
+          const originalEnd = payload.deliveryAttemptEnd;
+          const retryOfKnownUnsent =
+            input &&
+            originalEnd?.sessionId === session.id &&
+            isReceiptSeq(originalEnd.endSeq) &&
+            input.seq > originalEnd.endSeq;
+          const after = sameTurnRegistration
+            ? Math.max(call.seq, nativeAttempt.seq)
+            : nativeAttempt.seq;
+          const hasDraft = prepared && (sameTurnRegistration || retryOfKnownUnsent);
+          candidates = hasDraft && final && final.seq > after ? [final] : [];
+        } else {
+          const callId = payload.reviewCallId ?? payload.deliverCallId;
+          const callSession = payload.reviewSessionId ?? payload.deliverSessionId;
+          // Older receipts used an exact result link in the final model reply.
+          const after =
+            (callSession === session.id ? calls.get(callId)?.seq : undefined) ?? input?.seq;
+          candidates = [...finals.values()].filter((event) => {
+            if (
+              after === undefined
+                ? callId || event.time < notification.createdAt
+                : event.seq <= after
+            )
+              return false;
+            const blocks = event.data.message.content
+              .filter((block) => block.type === 'text')
+              .map((block) => block.text);
+            return hasDeliveryLink(
+              blocks,
+              origin,
+              result.id,
+              task.id,
+              result.evidence.length,
+              !payload.exactResultLink,
+            );
+          });
+        }
       } else {
         const final = input ? finals.get(input.turn) : undefined;
         candidates = input && final && final.seq > input.seq ? [final] : [];
       }
       const final = candidates.find((event) => {
         const end = ends.get(event.data.turn);
-        return end?.data.reason.kind === 'completed' && end.seq > event.seq;
+        return (
+          (!expected || event.data.turn === expected.turn) &&
+          end?.data.reason.kind === 'completed' &&
+          end.seq > event.seq
+        );
       });
       if (final) {
         if (delivery?.result.evidence.length) {
@@ -2637,6 +2755,10 @@ export class Managers {
           }
           if (this.closed) return;
           this.authority(session.id, manager.id);
+          if (this.store.activeBinding(delivery.result.taskId)?.id !== delivery.bindingId) {
+            this.store.supersedeManagerDelivery(notification.id);
+            continue;
+          }
         }
         const end = ends.get(final.data.turn)!;
         this.store.managerNotificationDelivered(notification.id, session.id, {
@@ -2646,8 +2768,30 @@ export class Managers {
           endSeq: end.seq,
         });
       } else if (!payload.deliveryOnly) {
-        this.store.managerEventUnknown(notification.id);
-      } else if (payload.deliveryOnly && candidates.length) {
+        if (!live || input) this.store.managerEventUnknown(notification.id);
+      } else if (nativeAttempt) {
+        const end = ends.get(nativeAttempt.turn);
+        const hadVisibleReply = (visible.get(nativeAttempt.turn) ?? -1) > nativeAttempt.seq;
+        if (
+          !hadVisibleReply &&
+          end?.data.reason.kind === 'completed' &&
+          end.seq > nativeAttempt.seq
+        ) {
+          this.store.managerNativeDeliveryAttemptEnded(notification.id, {
+            sessionId: session.id,
+            turn: nativeAttempt.turn,
+            endSeq: end.seq,
+            callId: nativeAttempt.callId,
+            messageId: nativeAttempt.messageId,
+          });
+        } else if (this.store.managerDeliveryUncertain(notification.id)) {
+          this.store.managerProblem(
+            manager.botId,
+            '成果回复的原生轮次未确认正常结束，请打开管理对话核对。',
+            notification.id,
+          );
+        }
+      } else if (candidates.length) {
         // A persisted visible reply with a missing/error/repaired closer is ambiguous; do not blindly redeliver it.
         if (this.store.managerDeliveryUncertain(notification.id))
           this.store.managerProblem(
@@ -2655,30 +2799,8 @@ export class Managers {
             '已有成果回复但原生轮次未确认结束，请打开管理对话核对；没有自动重复交付或执行。',
             notification.id,
           );
-      } else if (payload.deliveryOnly && !payload.deliveryRetryExhausted) {
-        if (input && inputEnd && inputEnd.seq > input.seq) {
-          if (inputEnd.data.reason.kind === 'completed' || inputEnd.data.reason.kind === 'error')
-            this.store.managerDeliveryAttemptEnded(notification.id, input.messageId, {
-              sessionId: session.id,
-              turn: input.turn,
-              endSeq: inputEnd.seq,
-            });
-          else if (this.store.managerDeliveryUncertain(notification.id))
-            this.store.managerProblem(
-              manager.botId,
-              '补交付轮次已被中断，请打开 Bot 对话核对；没有自动重复交付。',
-              notification.id,
-            );
-        } else if (
-          (input || notification.state === 'entered') &&
-          this.store.managerDeliveryUncertain(notification.id)
-        ) {
-          this.store.managerProblem(
-            manager.botId,
-            '补交付输入已进入会话，但没有可确认的轮次结束记录；已停止自动唤醒，请打开 Bot 对话核对。',
-            notification.id,
-          );
-        }
+      } else if (input || notification.state === 'entered') {
+        this.store.managerDeliveryUncertain(notification.id);
       }
     }
   }
@@ -3354,6 +3476,17 @@ export class Managers {
   }
   private staleRecoveryNotice(event: ManagerEvent): boolean {
     if (!event.taskId) return false;
+    if (event.id.startsWith('manager-event:settled:')) {
+      const { task, run, result } = this.store.taskDetail(event.taskId);
+      if (
+        run &&
+        result &&
+        event.id === `manager-event:settled:${run.id}` &&
+        (task.managerReviewed || task.lifecycle === 'completed') &&
+        !this.store.usesNativeResultDelivery(result.id)
+      )
+        return true;
+    }
     const late = this.lateJobNotice(event);
     if (late) {
       const saved = this.store.lateJobRecovery(late.runId),
@@ -3425,21 +3558,20 @@ export class Managers {
     const { task, result } = this.store.taskDetail(taskId);
     if (!result || result.id !== resultId || !['review', 'completed'].includes(task.lifecycle))
       return 'This result changed. Finish without delivering it.';
-    const resultLink = deliveryResultLink(
-      workUrl({ kind: 'result', taskId, resultId }),
-      this.webOrigin(),
-    );
     const savedText =
       typeof draft === 'string' ? `\nRegistered delivery draft (use as context): ${draft}` : '';
     const status =
       task.lifecycle === 'completed'
-        ? 'The task is completed. Report its actual outcome and checks with the link.'
+        ? 'The task is completed. Report its actual outcome and checks.'
         : requiresHumanAcceptance(task)
           ? 'The current result still needs an owner decision. State the specific decision.'
           : task.controlMode === 'auto'
             ? 'The current result is still awaiting Bot review.'
             : 'Bot review is paused until automatic management resumes.';
-    return `Finish the handoff here with a short outcome and this one exact result link. ${status} Copy the link verbatim into your final visible reply. Use detail for facts if needed. Use detail.progress.reload for any code load claim. There is no need to call deliver again.${savedText}\n${resultLink}`;
+    const register = savedText
+      ? 'Use the registered outcome.'
+      : 'Call deliver with this taskId, resultId and a short outcome in text.';
+    return `Finish this handoff in the original conversation. ${status} ${register} In the final visible reply report only the outcome and any needed decision. Super Bot adds the exact result entry. Use detail.progress.reload for any code load claim.${savedText}`;
   }
   private endedInputs = new Map<string, string>();
   private wakeTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -3515,16 +3647,36 @@ export class Managers {
           const recover = this.store.claimManagerReconciliation(bot.id);
           if (recover.length) {
             problemEventId = recover[0]!.id;
-            await this.reconcileDelivery(
-              { id: SessionId(manager.sessionId) } as Session,
-              false,
-              recover,
-            );
+            await this.recoverDelivery(manager.sessionId, recover);
             if (this.closed) break;
             this.authority(manager.sessionId, manager.id);
           }
           let event = this.nextManagerEvent(bot.id);
           if (!event) continue;
+          const proposed = JSON.parse(event.payload);
+          if (
+            proposed.nativeDelivery &&
+            isReceiptSeq(proposed.receiptStartSeq) &&
+            !proposed.deliveryAttemptEnd
+          ) {
+            // A native tool turn may have reached storage before the ledger receipt was committed.
+            // A still-running live turn is reconciled by its end hook, not by a concurrent cold read.
+            if (this.turnStartSeqs.has(manager.sessionId) || this.finishing.has(manager.sessionId))
+              continue;
+            problemEventId = event.id;
+            try {
+              await this.recoverDelivery(manager.sessionId, [event]);
+            } finally {
+              if (!this.closed && this.store.activeManager(bot.id)?.id === manager.id) {
+                const after = this.store.managerEvent(event.id);
+                if (after?.state === 'pending' && !JSON.parse(after.payload).deliveryAttemptEnd)
+                  this.store.managerDeliveryUncertain(event.id);
+              }
+            }
+            if (this.closed) break;
+            this.authority(manager.sessionId, manager.id);
+            continue;
+          }
           if (this.staleRecoveryNotice(event)) {
             this.store.settleManagerEvent(event.id);
             continue;
@@ -3619,23 +3771,6 @@ export class Managers {
             if ('run' in outcome) this.store.managerProblem(bot.id, '');
             continue;
           }
-          if (JSON.parse(event.payload).deliveryOnly) {
-            const checkedId = event.id;
-            await this.reconcileDelivery(agent.session, true, [event]);
-            if (this.closed) break;
-            this.authority(agent.id, manager.id);
-            if (
-              agent.status !== 'idle' ||
-              agent.inbox.nextTurn.length ||
-              agent.inbox.nextStep.length
-            )
-              continue;
-            event = this.nextManagerEvent(bot.id);
-            if (!event) continue;
-            // A different delivery receives its own receipt check on the next pump.
-            if (event.id !== checkedId && JSON.parse(event.payload).deliveryOnly) continue;
-            retryEventId = problemEventId = event.id;
-          }
           if (wakeFull()) continue;
           const wakeLimit = runtimeLimits(this.options).managerWakesPerHour;
           if (this.store.managerWakeCount(bot.id, Date.now() - 60 * 60 * 1000) >= wakeLimit) {
@@ -3681,7 +3816,7 @@ export class Managers {
                       ? 'Read detail for this exact task and report gitLabRelease.detail and its exact job link in your reply. Use current observed status. Do not dispatch, retry or poll this job.'
                       : /^manager-event:stage-(settled|blocked|unavailable):/.test(event.id)
                         ? `Read detail for this exact task. Preserve its original owner scope. ${STAGE_GUIDANCE} ${GITLAB_RELEASE_GUIDANCE} Briefly state actual progress and current next action when information changed. Report a blocked condition without attempting to bypass it.`
-                        : `Read current ledger state. Do not assume the event is still current. Do not manufacture new tasks. If a new result is ready, follow the delivery instructions and put its single exact result link in the final reply. For a pending Worker question, follow detail's questionReplyInstruction. Keep pre-creation clarification conversational. Do not repeat stale notices. Finish after useful bounded work; do not poll.${this.questionNotice(bot.id, event)}`;
+                        : `Read current ledger state. Do not assume the event is still current. Do not manufacture new tasks. If a new result is ready, follow the delivery instructions and give a short outcome and any needed owner decision. For a pending Worker question, follow detail's questionReplyInstruction. Keep pre-creation clarification conversational. Do not repeat stale notices. Finish after useful bounded work; do not poll.${this.questionNotice(bot.id, event)}`;
           const message = createUserMessage({
             source: {
               kind: 'super-bot-manager',
@@ -3696,7 +3831,18 @@ export class Managers {
               },
             ],
           });
-          if (!this.store.claimManagerEvent(event.id, message.id, JSON.stringify(message)))
+          const seq = agent.session.seq;
+          const receiptStart = isReceiptSeq(seq)
+            ? { sessionId: agent.id, managerId: manager.id, seq }
+            : undefined;
+          if (
+            !this.store.claimManagerEvent(
+              event.id,
+              message.id,
+              JSON.stringify(message),
+              receiptStart,
+            )
+          )
             continue;
           retryEventId = undefined;
           if (payload.deliveryOnly) {
@@ -3770,5 +3916,6 @@ export class Managers {
     this.recoveryScopes.clear();
     this.deliveryScopes.clear();
     this.finishing.clear();
+    this.receiptTurns.clear();
   }
 }

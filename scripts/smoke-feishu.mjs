@@ -15,6 +15,7 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { build } from 'esbuild';
@@ -161,7 +162,7 @@ async function wait(query, label, attempts = 230) {
   }
   assert.fail(`Timed out: ${label} (see ${base})`);
 }
-async function launch(name, generation, pathOverride) {
+async function launch(name, generation, pathOverride, extraEnv = {}) {
   const path = join(base, `${name}-${generation}.log`);
   const file = await open(path, 'wx', 0o600);
   const child = spawn(
@@ -169,7 +170,7 @@ async function launch(name, generation, pathOverride) {
     [cli, '--profile', name, '--host', '127.0.0.1', '--no-open', '--port', '0'],
     {
       cwd: root,
-      env: pathOverride ? { ...env, PATH: pathOverride } : env,
+      env: { ...env, ...extraEnv, ...(pathOverride ? { PATH: pathOverride } : {}) },
       stdio: ['ignore', file.fd, file.fd],
     },
   );
@@ -192,10 +193,10 @@ async function launch(name, generation, pathOverride) {
   }, `${name} native ready`);
   return { ...(await authenticateHost(url)), url };
 }
-async function stop(name) {
+async function stop(name, signal = 'SIGTERM') {
   const state = children.get(name);
   if (!state) return;
-  if (!state.exited) state.child.kill('SIGTERM');
+  if (!state.exited) state.child.kill(signal);
   const timer = setTimeout(() => {
     if (!state.exited) state.child.kill('SIGKILL');
   }, 5000);
@@ -360,15 +361,16 @@ async function smokeDeliveryLinks(host, ownerBot, group, sessionId) {
   assert.ok(!originalMessages[0].text.includes('/api/super-bot-file'));
   assert.ok(!originalMessages[0].text.includes(artifactReference));
   const transcript = await model(host, 'inspect-session', { sessionId });
-  const reply = transcript.assistantTexts.find((text) => text.includes(resultLink));
-  assert.ok(reply?.includes(artifactDeliveryText));
+  const reply = transcript.assistantTexts.find((text) => text.includes(artifactDeliveryText));
+  assert.ok(reply);
+  assert.ok(!reply.includes(resultLink));
   assert.ok(!reply.includes('/api/super-bot-file'));
   assert.ok(Object.values(artifactLinks).every((url) => !reply.includes(url)));
   const forwardedArtifacts = Object.values(artifactLinks).filter((url) =>
     originalMessages[0].text.includes(url),
   );
   assert.ok(forwardedArtifacts.includes(artifactLinks[artifactPrimary]));
-  assert.ok(forwardedArtifacts.length <= 2);
+  assert.equal(forwardedArtifacts.length, 1);
   const receipts = original.events.filter(
     (event) => event.kind === 'manager.delivered' && JSON.parse(event.data).resultId,
   );
@@ -591,6 +593,130 @@ async function runRecoverySmoke() {
     deploymentFlag,
     readLog,
   });
+}
+
+async function runDeliveryRestartSmoke() {
+  await configure(primary);
+  await configurePatch(primary, true);
+  await writeLegacy(primary, fixtureCredentials);
+  const requestFile = join(base, 'feishu-delivery-requests.jsonl');
+  const start = (generation, phase = '') =>
+    launch(primary, generation, undefined, {
+      SUPER_BOT_TEST_FEISHU_REQUESTS: requestFile,
+      SUPER_BOT_TEST_FEISHU_STOP_PHASE: phase,
+    });
+  const requests = async () => {
+    const log = await readFile(requestFile, 'utf8').catch((error) => {
+      if (error.code === 'ENOENT') return '';
+      throw error;
+    });
+    return log.trim() ? log.trim().split('\n').map(JSON.parse) : [];
+  };
+  const receipt = (resultId) => {
+    const db = new DatabaseSync(join(home, 'super-bot', primary, 'ledger.sqlite'), {
+      readOnly: true,
+    });
+    try {
+      const row = db
+        .prepare(`SELECT id,state,attempts,payload FROM outbox WHERE kind='feishu.delivery'
+        AND json_extract(payload,'$.resultId')=?`)
+        .get(resultId);
+      return row && { ...row, payload: JSON.parse(row.payload) };
+    } finally {
+      db.close();
+    }
+  };
+  const deliver = async (host, owner, sessionId) => {
+    await prompt(host, sessionId, artifactGoal);
+    return wait(async () => {
+      const { items } = await call(host, 'task.list', { botId: owner.id, q: artifactGoal });
+      if (items.length !== 1) return;
+      const task = await call(host, 'task.detail', { id: items[0].id, sessionId });
+      if (task.chatDelivery?.state === 'delivered') return task;
+    }, 'persisted precise native receipt');
+  };
+  let host = await start('delivery-pre-send', 'before-send');
+  const pastOwner = await bot(host, '飞书交付旧记录');
+  const past = await deliver(host, pastOwner, await manager(host, pastOwner));
+  const preview = await call(host, 'feishu.preview', {
+    botId: pastOwner.id,
+    chatId: existingGroup.chatId,
+  });
+  await call(host, 'feishu.bind', {
+    botId: pastOwner.id,
+    confirmationToken: preview.confirmationToken,
+  });
+  assert.deepEqual(await requests(), []);
+
+  const owner = await bot(host, '飞书持久交付');
+  const managerId = await manager(host, owner);
+  const { binding } = await call(host, 'feishu.create', {
+    botId: owner.id,
+    name: '飞书出站回执夹具群',
+    requestId: randomUUID(),
+  });
+  await feishu(host, 'connection', { connection: 'reconnecting' });
+  const original = await deliver(host, owner, managerId);
+  const resultId = original.result.id;
+  assert.deepEqual(await requests(), []);
+  await feishu(host, 'connection', { connection: 'reconnected' });
+  const attempted = await wait(
+    async () => (await requests())[0],
+    'dispatch held before external send',
+  );
+  assert.equal(attempted.chatId, binding.chatId);
+  assert.equal(attempted.inserted, false);
+  assert.ok(attempted.text.includes(artifactLinks[artifactPrimary]));
+  assert.ok(attempted.text.includes(`super-bot-task=${original.task.id}&resultId=${resultId}`));
+  assert.equal(
+    Object.values(artifactLinks).filter((url) => attempted.text.includes(url)).length,
+    1,
+  );
+  assert.ok(!attempted.text.includes('/api/super-bot-file'));
+  assert.ok(!attempted.text.includes(artifactReference));
+  await stop(primary, 'SIGKILL');
+  assert.equal(receipt(resultId)?.state, 'sending');
+  assert.equal(receipt(resultId)?.attempts, 1);
+  assert.equal(receipt(past.result.id), undefined);
+
+  host = await start('delivery-post-send', 'after-send');
+  const accepted = await wait(
+    async () => (await requests())[1],
+    'external send held before local receipt',
+  );
+  assert.equal(accepted.uuid, attempted.uuid);
+  assert.equal(accepted.text, attempted.text);
+  assert.equal(accepted.inserted, true);
+  await stop(primary, 'SIGKILL');
+  assert.equal(receipt(resultId)?.state, 'sending');
+  assert.equal(receipt(resultId)?.attempts, 2);
+
+  host = await start('delivery-dedup');
+  const retried = await wait(
+    async () => (await requests())[2],
+    'idempotent recovery of accepted send',
+  );
+  assert.equal(retried.uuid, attempted.uuid);
+  assert.equal(retried.text, attempted.text);
+  assert.equal(retried.messageId, accepted.messageId);
+  assert.equal(retried.inserted, false);
+  await wait(
+    async () => (await sent(host, binding, artifactDeliveryText)).length === 1,
+    'local SDK reply',
+  );
+  await stop(primary);
+  assert.equal(receipt(resultId)?.state, 'done');
+  assert.equal(receipt(resultId)?.payload.messageId, accepted.messageId);
+
+  host = await start('delivery-after-receipt');
+  await prompt(host, managerId, 'FEISHU_SMOKE_SAME_MANAGER_AFTER_DELIVERY');
+  await hasSent(host, binding, '已收到 FEISHU_SMOKE_SAME_MANAGER_AFTER_DELIVERY');
+  assert.equal((await requests()).length, 3);
+  assert.equal((await requests()).filter((item) => item.inserted).length, 1);
+  assert.equal((await sent(host, binding, artifactDeliveryText)).length, 0);
+  console.log(
+    `PASS durable Feishu result, pre-send restart, lost acknowledgement, and no history backfill (${base})`,
+  );
 }
 
 async function runReceiptSmoke() {
@@ -1079,22 +1205,17 @@ async function runFeishuSmoke() {
     null,
     'Duplicate redelivery cannot create a different evidence category',
   );
-  await wait(
-    async () =>
-      (await model(host, 'inspect-session', { sessionId: aSession })).assistantTexts.some((text) =>
-        text.includes(ready.result.id),
-      ),
-    'result linked from original native chat',
-  );
-  const legacyDelivery = await wait(async () => {
+  const fileDelivery = await wait(async () => {
     const value = await detail();
     return (
       value.chatDelivery?.state === 'delivered' &&
       value.deliveredResult?.id === ready.result.id &&
       value
     );
-  }, 'untagged native delivery receipt');
-  assert.deepEqual(legacyDelivery.deliveredResult.links, {});
+  }, 'native receipt for the exact file result');
+  assert.deepEqual(fileDelivery.deliveredResult.links, {});
+  const resultLink = `${host.base}/#super-bot-task=${ready.task.id}&resultId=${ready.result.id}`;
+  await hasSent(host, groupA, resultLink);
   if (ui) {
     const flow = ui.page.locator('[data-slot="conversation.chat.flow"]');
     try {
@@ -1462,6 +1583,7 @@ async function runFeishuSmoke() {
 try {
   if (process.argv.includes('--req005')) await runRecoverySmoke();
   else if (process.argv.includes('--req008')) await runReceiptSmoke();
+  else if (process.argv.includes('--delivery-restart')) await runDeliveryRestartSmoke();
   else await runFeishuSmoke();
 } catch (error) {
   if (ui) {
@@ -1475,5 +1597,5 @@ try {
   throw error;
 } finally {
   await ui?.browser.close();
-  await Promise.all([...children.keys()].map(stop));
+  await Promise.all([...children.keys()].map((name) => stop(name)));
 }

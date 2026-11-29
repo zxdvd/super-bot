@@ -65,6 +65,8 @@ import {
 } from './gitlab-release-fixture.ts';
 import {
   artifactDeliveryText,
+  artifactDocumentPrimary,
+  artifactDocumentPrimaryGoal,
   artifactEditReply,
   artifactGoal,
   artifactLinks,
@@ -845,7 +847,7 @@ class ProbeAdapter extends LlmAdapter {
           };
         else if (
           trigger?.source?.kind === 'user' &&
-          [artifactGoal, artifactPortProbeGoal].includes(text)
+          [artifactGoal, artifactPortProbeGoal, artifactDocumentPrimaryGoal].includes(text)
         )
           plan = {
             action: 'create',
@@ -1021,7 +1023,9 @@ class ProbeAdapter extends LlmAdapter {
       }
       if (
         prior?.action === 'review' &&
-        [artifactGoal, artifactPortProbeGoal].includes(value?.task?.goal)
+        [artifactGoal, artifactPortProbeGoal, artifactDocumentPrimaryGoal].includes(
+          value?.task?.goal,
+        )
       ) {
         const workerSummary = later
           .filter((m) => m.role === 'tool')
@@ -1043,6 +1047,19 @@ class ProbeAdapter extends LlmAdapter {
             ? artifactPortProbeText
             : artifactDeliveryText;
         plan = { action: 'deliver', taskId: prior.taskId, resultId: prior.resultId, text };
+      }
+      if (
+        !plan &&
+        prior?.action === 'review' &&
+        ['completed', 'review'].includes(value?.task?.lifecycle) &&
+        successfulTool
+      ) {
+        plan = {
+          action: 'deliver',
+          taskId: prior.taskId,
+          resultId: prior.resultId,
+          text: value?.humanAcceptanceRequired ? '已核对成果，等待你确认。' : '已按验收条件完成。',
+        };
       }
       if (plan) {
         if (options.sessionId) {
@@ -1166,7 +1183,22 @@ class ProbeAdapter extends LlmAdapter {
         reply = text.slice('CHAT_LINK_MARKDOWN:'.length);
       else if (trigger?.source?.kind === 'user' && text.startsWith('FEISHU_SMOKE_'))
         reply = `已收到 ${text}`;
-      else if (prior?.action === 'deliver' && prior.text === artifactDeliveryText) {
+      else if (prior?.action === 'deliver' && value?.delivery?.nativeDelivery) {
+        reply = value.delivery.text;
+        const revisionKey = `artifact-revision:${options.sessionId}:${trigger?.id}`;
+        if (
+          reply === artifactRevision.text &&
+          options.sessionId &&
+          !this.heldManagerInputs.has(revisionKey)
+        ) {
+          this.heldManagerInputs.add(revisionKey);
+          await new Promise<void>((release) =>
+            this.stalled.set(options.sessionId!, { release, signal: options.signal }),
+          );
+          this.stalled.delete(options.sessionId);
+          options.signal?.throwIfAborted();
+        }
+      } else if (prior?.action === 'deliver' && prior.text === artifactDeliveryText) {
         reply =
           later
             .findLast((m) => m.role === 'tool')
@@ -1490,7 +1522,11 @@ class ProbeAdapter extends LlmAdapter {
       const localCli = goal.startsWith('LOCAL_CLI_PROBE');
       const progressProbe = goal.startsWith('MIRROR_PROGRESS_PROBE');
       const revisedArtifact = goal === artifactPortProbeGoal && revised;
-      const reportedArtifacts = goal === artifactGoal || goal === artifactPortProbeGoal;
+      const reportedArtifacts = [
+        artifactGoal,
+        artifactPortProbeGoal,
+        artifactDocumentPrimaryGoal,
+      ].includes(goal);
       const artifactReport = reportedArtifacts
         ? revisedArtifact
           ? artifactRevision.text
@@ -1802,7 +1838,12 @@ class ProbeAdapter extends LlmAdapter {
                                         files: [file],
                                         ...(reportLinks && { links: reportLinks }),
                                         ...(reportedArtifacts &&
-                                          !revisedArtifact && { primaryLink: artifactPrimary }),
+                                          !revisedArtifact && {
+                                            primaryLink:
+                                              goal === artifactDocumentPrimaryGoal
+                                                ? artifactDocumentPrimary
+                                                : artifactPrimary,
+                                          }),
                                       },
                                     }
                                   : null;

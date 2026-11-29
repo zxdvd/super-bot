@@ -10,6 +10,8 @@ export const artifactLinks = {
   '飞书文档 · 联调方案': 'https://example.feishu.cn/docx/synthetic-plan',
 };
 export const artifactPrimary = '客户端 CR 1842763';
+export const artifactDocumentPrimary = '飞书文档 · 联调方案';
+export const artifactDocumentPrimaryGoal = '请将这份隔离联调方案登记为首要交付入口，由我亲自验收。';
 export const supplementalDoc = 'https://example.feishu.cn/docx/synthetic-notes';
 export const replacementMr = 'https://gitlab.example.invalid/team/service/-/merge_requests/1092';
 export const artifactReference = 'https://reference.example.invalid/guide';

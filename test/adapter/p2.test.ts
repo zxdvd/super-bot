@@ -437,7 +437,10 @@ for (const policy of ['bot', 'human'] as const)
       assert.equal(reviewed.humanAcceptanceRequired, policy === 'human');
       const delivered = (await f.nativeCall('deliver', delivery)).delivery;
       assert.equal(delivered.humanAcceptanceRequired, policy === 'human');
-      assert.match(delivered.markdown, new RegExp(`resultId=${resultId}`));
+      assert.equal(delivered.nativeDelivery, true);
+      assert.equal(delivered.resultId, resultId);
+      assert.equal(delivered.text, delivery.text);
+      assert.equal(delivered.markdown, undefined);
       await f.emit({ type: 'turn/start', data: { turn: 2 } });
       await f.native('continue', 2, '继续。');
       const noNewDirection = await f.nativeResult('continue', {
@@ -2615,13 +2618,27 @@ for (const waiters of [1, 12]) {
     await pump();
     assert.equal(manager.messages.at(-1).source.eventId, deliveryId);
     await enterManager(manager);
-    const { delivery } = await f.call('deliver-independent', {
+    const deliveryArgs = {
       action: 'deliver',
       taskId: ready.task.id,
       resultId: ready.result!.id,
       text: 'Evidence ready',
-    });
-    await endManager(manager, delivery.markdown);
+    };
+    await f.emit(
+      {
+        type: 'tool/call',
+        data: {
+          turn: manager.turn,
+          step: 0,
+          name: 'super_bot_manage',
+          callId: 'deliver-independent',
+          arguments: JSON.stringify(deliveryArgs),
+        },
+      },
+      manager.id,
+    );
+    const { delivery } = await f.call('deliver-independent', deliveryArgs);
+    await endManager(manager, delivery.text);
     assert.equal(
       notice(deliveryId),
       undefined,
@@ -3120,14 +3137,11 @@ test('code delivery from native chat preserves a dirty Git baseline and reports 
     resultId: report.resultId,
     text: `${summary}\n${checks}`,
   });
-  assert.match(delivery.markdown, /Web and Desktop loading unverified/);
-  assert.ok(delivery.markdown.includes(`resultId=${report.resultId}`));
-  assert.match(delivery.markdown, /\[查看完整交付\]/);
-  assert.doesNotMatch(delivery.markdown, /super-bot-file/);
-  assert.deepEqual(
-    delivery.files.map((file: { name: string }) => file.name),
-    ['facts.md', 'app.mjs'],
-  );
+  assert.equal(delivery.nativeDelivery, true);
+  assert.equal(delivery.resultId, report.resultId);
+  assert.match(delivery.text, /Web and Desktop loading unverified/);
+  assert.equal(delivery.markdown, undefined);
+  assert.equal(delivery.files, undefined);
   assert.equal(reviewed.task.lifecycle, 'completed');
   assert.equal(detail.result.humanAcceptedAt, null);
 });

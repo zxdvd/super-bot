@@ -5,7 +5,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session';
 import { finalAssistantText, isNativeOwner, messageText } from './dsh-chat-events.ts';
-import { feishuDeliveryText } from './feishu-delivery.ts';
+import { feishuDeliveryText, feishuRegisteredDeliveryText } from './feishu-delivery.ts';
 import { groupEvidence, recordGroupEvidence } from './feishu-group-evidence.ts';
 import type { FeishuGroups } from './feishu-groups.ts';
 import { reserveFeishuInput, untilFeishuAbort, type FeishuInput } from './feishu-inputs.ts';
@@ -21,6 +21,16 @@ import {
 } from './feishu-types.ts';
 import type { Managers } from './manager.ts';
 import { AppError } from './model.ts';
+import {
+  beginFeishuDelivery,
+  FEISHU_SEND_DEDUP_MS,
+  feishuDeliveryIssue,
+  finishFeishuDelivery,
+  matchesNativeDeliveryTurn,
+  readyFeishuDeliveries,
+  reserveFeishuDelivery,
+  type FeishuDelivery,
+} from './store/feishu-delivery.ts';
 import type { Store } from './store.ts';
 
 type Connection = Exclude<FeishuConnectionState, 'reconnected'>;
@@ -31,12 +41,21 @@ type Issue = { bindingId: string; text: string };
 type NativeMessages = {
   sequence: number;
   web: Map<string, Route | null>;
+  calls: string[];
+  inputs: string[];
   assistant?: { route: Route; turn: number; messageId: string; text: string };
 };
 
 const SEND_RETRY_DELAYS = [0, 1000, 3000];
+const DELIVERY_UNCONFIRMED = '飞书投递未确认。完整结果可在原 Bot 对话核对。';
 
 export type FeishuBridgeStatus = { connection: Connection; error?: string };
+
+function retryableSend(error: unknown): boolean {
+  return (
+    error instanceof AppError && ['feishu-send-retryable', 'feishu-timeout'].includes(error.code)
+  );
+}
 
 function ingressRejection(error: unknown): string | undefined {
   if (error instanceof AppError) {
@@ -66,6 +85,8 @@ export class FeishuBridge {
   private incoming = new Map<string, Promise<void>>();
   private outgoing = new Map<string, Promise<void>>();
   private inFlight = new Set<Promise<void>>();
+  private sendingDeliveries = new Set<string>();
+  private deliveryTimer?: ReturnType<typeof setInterval>;
   private inboundErrors = new Map<string, Issue>();
   private outboundErrors = new Map<string, Issue>();
 
@@ -93,6 +114,12 @@ export class FeishuBridge {
       (botId, bindingId) => this.running && this.groups.get(botId)?.id === bindingId,
     );
     if (stopBindingCheck) this.disposers.push(stopBindingCheck);
+    this.disposers.push(
+      this.store.registerFeishuDeliveryCapture((botId, resultId) => {
+        const binding = this.running && this.groups.get(botId);
+        if (binding) reserveFeishuDelivery(this.store.db, this.config, binding, resultId);
+      }),
+    );
     this.disposers.push(this.groups.onUnbound((bindingId) => this.revokeBinding(bindingId)));
     this.disposers.push(
       this.ctx.on('session/event', (session, event) => this.observe(session, event)),
@@ -115,6 +142,8 @@ export class FeishuBridge {
       }),
     );
     for (const agent of this.ctx.agents.list()) this.seedInbox(agent);
+    this.deliveryTimer = setInterval(() => this.pumpDeliveries(), 1000);
+    this.deliveryTimer.unref();
     try {
       this.transport.start({
         onMessage: (message) => {
@@ -140,6 +169,7 @@ export class FeishuBridge {
     if (this.running) {
       this.running = false;
       this.connection = 'stopped';
+      clearInterval(this.deliveryTimer);
       this.invalidateEpoch();
       for (const stop of this.disposers.splice(0)) {
         try {
@@ -168,6 +198,7 @@ export class FeishuBridge {
     const error =
       this.connectionError ??
       (outbound?.bindingId === binding?.id ? outbound?.text : undefined) ??
+      (binding ? feishuDeliveryIssue(this.store.db, binding.id) : undefined) ??
       (inbound?.bindingId === binding?.id ? inbound?.text : undefined);
     return {
       connection: this.connection,
@@ -217,7 +248,10 @@ export class FeishuBridge {
     this.connection = state === 'reconnected' ? 'ready' : state;
     this.connectionError =
       state === 'stopped' ? '飞书连接已停止，请检查当前宿主的飞书应用配置。' : undefined;
-    if (this.connection === 'ready') this.epoch = { since: Date.now(), bindings: new Map() };
+    if (this.connection === 'ready') {
+      this.epoch = { since: Date.now(), bindings: new Map() };
+      this.pumpDeliveries();
+    }
   }
 
   private newerThan(route: Route, createdAt: number): boolean {
@@ -256,14 +290,14 @@ export class FeishuBridge {
     queue: Map<string, Promise<void>>,
     route: BindingEpoch,
     work: () => Promise<void>,
-  ): void {
+  ): boolean {
     const leave = this.admission.tryEnter('飞书群消息收发');
     if (!leave) {
       this.outboundErrors.set(route.binding.botId, {
         bindingId: route.binding.id,
         text: '本端重载中，本条消息尚未转发。',
       });
-      return;
+      return false;
     }
     const key = route.binding.id;
     const task = (queue.get(key) ?? Promise.resolve()).then(work).finally(() => {
@@ -273,6 +307,97 @@ export class FeishuBridge {
     });
     queue.set(key, task);
     this.inFlight.add(task);
+    return true;
+  }
+
+  private pumpDeliveries(): void {
+    const epoch = this.epoch;
+    if (!epoch) return;
+    let ready: FeishuDelivery[];
+    try {
+      ready = readyFeishuDeliveries(this.store.db, this.config);
+    } catch {
+      return; // Preserve the durable entries for the next check if the local read fails.
+    }
+    for (const delivery of ready) {
+      if (this.sendingDeliveries.has(delivery.id)) continue;
+      const binding = this.groups.get(delivery.botId);
+      if (!binding || binding.id !== delivery.bindingId) continue;
+      const route = this.bindingEpoch(binding, epoch);
+      const admitted = this.enqueue(this.outgoing, route, async () => {
+        try {
+          await this.sendDelivery(route, delivery);
+        } catch {
+          if (this.current(route))
+            this.outboundErrors.set(binding.botId, {
+              bindingId: binding.id,
+              text: DELIVERY_UNCONFIRMED,
+            });
+        } finally {
+          this.sendingDeliveries.delete(delivery.id);
+        }
+      });
+      if (admitted) this.sendingDeliveries.add(delivery.id);
+    }
+  }
+
+  private async sendDelivery(route: BindingEpoch, delivery: FeishuDelivery): Promise<void> {
+    const { binding, signal } = route;
+    if (!this.current(route)) return;
+    const fits = (text: string) =>
+      feishuTextDataFits(feishuTextData(binding.chatId, text, delivery.uuid));
+    let text = delivery.text;
+    if (text === undefined) {
+      const result = this.store.resultById(delivery.resultId);
+      if (result?.taskId !== delivery.taskId) return;
+      const confirmed = this.store.deliveredResult(this.store.getTask(delivery.taskId), result);
+      if (!confirmed) return;
+      text = feishuRegisteredDeliveryText(
+        { ...confirmed, resultId: result.id, text: confirmed.deliveryText ?? result.summary },
+        this.ctx.webServer?.getOrigin() ?? '',
+        fits,
+      );
+    }
+    if (!fits(text)) {
+      finishFeishuDelivery(this.store.db, delivery.id, {
+        error: '交付文本超出飞书消息长度限制。完整结果可在原 Bot 对话核对。',
+      });
+      return;
+    }
+
+    let firstAttemptAt = delivery.firstAttemptAt;
+    const withinDedupWindow = () =>
+      firstAttemptAt === undefined || Date.now() < firstAttemptAt + FEISHU_SEND_DEDUP_MS;
+    const retryDelays = withinDedupWindow() ? SEND_RETRY_DELAYS.slice(delivery.attempts) : [];
+    for (const wait of retryDelays) {
+      if (wait && firstAttemptAt !== undefined)
+        await delay(wait, undefined, { signal }).catch(() => {});
+      if (!this.current(route)) return;
+      if (!withinDedupWindow()) break;
+      const now = Date.now();
+      if (!beginFeishuDelivery(this.store.db, delivery.id, text, now)) return;
+      firstAttemptAt ??= now;
+      let messageId: string | void;
+      try {
+        const sent = this.transport.sendText(
+          binding.chatId,
+          text,
+          delivery.uuid,
+          () => this.current(route) && withinDedupWindow(),
+        );
+        messageId = await untilFeishuAbort(sent, signal);
+      } catch (error) {
+        if (!this.current(route)) return;
+        if (!retryableSend(error)) break;
+        continue;
+      }
+      finishFeishuDelivery(this.store.db, delivery.id, {
+        ...(messageId ? { messageId } : {}),
+        deliveredAt: Date.now(),
+      });
+      return;
+    }
+    finishFeishuDelivery(this.store.db, delivery.id, { error: DELIVERY_UNCONFIRMED });
   }
 
   private receive(message: FeishuGroupTextMessage): void {
@@ -419,10 +544,7 @@ export class FeishuBridge {
             await untilFeishuAbort(sent, signal);
             return;
           } catch (error) {
-            const retryable =
-              error instanceof AppError &&
-              ['feishu-send-retryable', 'feishu-timeout'].includes(error.code);
-            if (!retryable || attempt === SEND_RETRY_DELAYS.length - 1) throw error;
+            if (!retryableSend(error) || attempt === SEND_RETRY_DELAYS.length - 1) throw error;
           }
         }
       } catch (error) {
@@ -445,7 +567,7 @@ export class FeishuBridge {
   private state(session: Session): NativeMessages {
     let state = this.native.get(session);
     if (!state) {
-      state = { sequence: -1, web: new Map() };
+      state = { sequence: -1, web: new Map(), calls: [], inputs: [] };
       this.native.set(session, state);
     }
     return state;
@@ -465,6 +587,7 @@ export class FeishuBridge {
       ![
         'agent/inbox/spliced',
         'user/message',
+        'tool/call',
         'assistant/message',
         'turn/start',
         'turn/end',
@@ -492,6 +615,12 @@ export class FeishuBridge {
           state.web.set(message.id, liveRoute());
       }
     } else if (event.type === 'user/message') {
+      if (
+        event.surfaceOp === 'append' &&
+        event.data.source.kind === 'super-bot-manager' &&
+        event.data.source.eventId.startsWith('manager-event:delivery:')
+      )
+        state.inputs.push(event.data.id);
       const route = state.web.get(event.data.id);
       state.web.delete(event.data.id);
       if (
@@ -504,6 +633,15 @@ export class FeishuBridge {
         const text = messageText(event.data);
         if (text.trim()) this.forward(route, 'web', event.data.id, `网页用户\n${text}`);
       }
+    } else if (event.type === 'tool/call') {
+      if (event.data.name === 'super_bot_manage') {
+        try {
+          if (JSON.parse(event.data.arguments)?.action === 'deliver')
+            state.calls.push(event.data.callId);
+        } catch {
+          /* Invalid tool arguments cannot have registered a delivery. */
+        }
+      }
     } else if (event.type === 'assistant/message') {
       const route = liveRoute(),
         text = finalAssistantText(event);
@@ -513,7 +651,10 @@ export class FeishuBridge {
           : undefined;
     } else {
       const reply = state.assistant;
+      const { calls, inputs } = state;
       state.assistant = undefined;
+      state.calls = [];
+      state.inputs = [];
       if (
         event.type === 'turn/end' &&
         event.data.reason.kind === 'completed' &&
@@ -521,6 +662,13 @@ export class FeishuBridge {
         this.newerThan(reply.route, event.time) &&
         this.current(reply.route)
       ) {
+        if (matchesNativeDeliveryTurn(this.store.db, bot.id, session.id, calls, inputs)) {
+          void this.managers.waitForChatDelivery(session.id).then(
+            () => this.pumpDeliveries(),
+            () => {},
+          );
+          return;
+        }
         this.forward(reply.route, 'assistant', reply.messageId, reply.text, {
           turn: reply.turn,
           endSeq: event.seq,

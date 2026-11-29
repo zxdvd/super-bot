@@ -34,7 +34,7 @@ const BOT_IDENTITY_RETRY_MS = 10_000;
 const FEISHU_ORIGIN = 'https://open.feishu.cn';
 const MISSING_FEISHU_SCOPE = 99991672;
 const ALL_GROUP_TEXT_SCOPES = new Set(['im:message.group_msg', 'im:message.group_msg:readonly']);
-const SEND_THROTTLED_CODES = new Set([230020, 99991400]);
+const SEND_RETRYABLE_CODES = new Set([230020, 230049, 99991400]);
 const MONTHLY_QUOTA_CODE = 99991403;
 const GROUP_MESSAGE_ID = /^om_[A-Za-z0-9_]{1,125}$/;
 const RECEIVED_EMOJI = 'THUMBSUP';
@@ -292,7 +292,7 @@ function sendHttpError(error: unknown): AppError {
   const { status, data } = object(object(error).response);
   const code = object(data).code;
   if (code === MONTHLY_QUOTA_CODE) return sendFailed();
-  if (typeof code === 'number' && SEND_THROTTLED_CODES.has(code)) return sendRetryable();
+  if (typeof code === 'number' && SEND_RETRYABLE_CODES.has(code)) return sendRetryable();
   return typeof status !== 'number' || status === 408 || status === 429 || status >= 500
     ? sendRetryable()
     : sendFailed();
@@ -708,7 +708,7 @@ export function createFeishuTransport(
         return { chatId: group.chat_id, name: displayName(group.name ?? name) };
       }, failure);
     },
-    sendText(chatId, text, uuid, canDispatch): Promise<void> {
+    sendText(chatId, text, uuid, canDispatch): Promise<string> {
       return rest(
         async () => {
           if (!isReady(connection))
@@ -724,9 +724,10 @@ export function createFeishuTransport(
             data,
           });
           if (typeof response?.code === 'number' && response.code !== 0) {
-            throw SEND_THROTTLED_CODES.has(response.code) ? sendRetryable() : sendFailed();
+            throw SEND_RETRYABLE_CODES.has(response.code) ? sendRetryable() : sendFailed();
           }
           if (response?.code !== 0 || !response.data?.message_id) throw sendRetryable();
+          return response.data.message_id;
         },
         sendHttpError,
         () => isReady(connection) && (canDispatch?.() ?? true),

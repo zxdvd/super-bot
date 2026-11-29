@@ -16,6 +16,7 @@ async function fixture(
   fullAccess?: boolean,
   extra: Record<string, unknown> = {},
   fileName = 'result.md',
+  nativeDelivery = true,
 ) {
   t.mock.timers.enable({ apis: ['Date', 'setInterval'] });
   const root = realpathSync(process.cwd());
@@ -47,7 +48,22 @@ async function fixture(
     summary: 'Facts written',
     checks: 'Read facts',
     evidence: await collectEvidence(directory, [file]),
+    ...(nativeDelivery
+      ? {
+          links: {
+            MR: `https://gitlab.example.test/team/app/-/merge_requests/42?view=${'x'.repeat(12000)}`,
+          },
+          primaryLink: 'MR',
+        }
+      : {}),
   });
+  // A historical fixture can seed a ready report from the link-based implementation.
+  if (!nativeDelivery)
+    store.db
+      .prepare(
+        "UPDATE reports SET data=json_remove(data,'$.nativeDelivery') WHERE runId=? AND kind='ready'",
+      )
+      .run(run.id);
   store.settleRun(run.id);
   // The initial scheduling notification has already been handled before this ready event.
   store.db
@@ -68,7 +84,14 @@ async function fixture(
   let idle = Promise.resolve();
   let allowed: string[] = [],
     prompt: () => string = () => '';
-  const session: any = { id: manager.requestedSessionId, header: { cwd: directory }, meta: {} };
+  const session: any = {
+    id: manager.requestedSessionId,
+    header: { cwd: directory },
+    meta: {},
+    get seq() {
+      return events.length;
+    },
+  };
   const agent: any = {
     id: session.id,
     session,
@@ -143,7 +166,9 @@ async function fixture(
     },
     sessionPersistence: {
       open: async () => ({
-        read: async () => ({ events: structuredClone(durable) }),
+        read: async (start = 0, size = durable.length) => ({
+          events: structuredClone(durable.slice(start, start + size)),
+        }),
         close: async () => {},
       }),
     },
@@ -195,12 +220,33 @@ async function fixture(
     await (managers as unknown as { pump(): Promise<void> }).pump();
     await new Promise<void>((resolve) => setImmediate(resolve));
   };
-  const call = (callId: string, args: Record<string, unknown>, sessionId = agent.id) =>
-    handler(args, {
+  const call = async (callId: string, args: Record<string, unknown>, sessionId = agent.id) => {
+    const opening = events.findLast((event) => ['turn/start', 'turn/end'].includes(event.type));
+    if (
+      args.action === 'deliver' &&
+      sessionId === agent.id &&
+      opening?.type === 'turn/start' &&
+      !events.some(
+        (event) =>
+          event.type === 'tool/call' &&
+          event.data.callId === callId &&
+          event.data.turn === opening.data.turn,
+      )
+    ) {
+      await emit('tool/call', {
+        turn: opening.data.turn,
+        step: 0,
+        callId,
+        name: 'super_bot_manage',
+        arguments: JSON.stringify(args),
+      });
+    }
+    return handler(args, {
       agent: sessionId === agent.id ? agent : { id: sessionId },
       callId,
       signal: new AbortController().signal,
     });
+  };
   const enter = async (turn: number) => {
     await emit('turn/start', { turn });
     const msg = agent.lastMessage;
@@ -301,7 +347,8 @@ async function fixture(
     emit,
     emitForeign,
     file,
-    waitForChatDelivery: () => managers.waitForChatDelivery(session.id),
+    waitForChatDelivery: (expected?: { turn: number; endSeq: number; messageId: string }) =>
+      managers.waitForChatDelivery(session.id, expected),
     beginNative: () => {
       agent.status = 'running';
       idle = new Promise<void>((resolve) => {
@@ -348,6 +395,209 @@ async function fixture(
   };
 }
 
+async function registerNativeDelivery(f: Awaited<ReturnType<typeof fixture>>, turn: number) {
+  const args = {
+    action: 'deliver',
+    taskId: f.task.id,
+    resultId: f.report.resultId,
+    text: '两项事实已回读，等待确认。',
+  };
+  const callId = `deliver-${turn}`;
+  await f.emit('tool/call', {
+    turn,
+    step: 0,
+    callId,
+    name: 'super_bot_manage',
+    arguments: JSON.stringify(args),
+  });
+  const result = await f.call(callId, args);
+  assert.deepEqual(result.delivery, {
+    taskId: f.task.id,
+    resultId: f.report.resultId,
+    text: args.text,
+    humanAcceptanceRequired: true,
+    nativeDelivery: true,
+  });
+  return args.text;
+}
+
+test('the native entry uses the completed reply and registered long review URL', async (t) => {
+  const f = await fixture(t, undefined, {}, undefined, true);
+  try {
+    await f.pulse();
+    await f.enter(1);
+    await f.review();
+    const outcome = await registerNativeDelivery(f, 1);
+    assert.equal(f.store.taskDetail(f.task.id).deliveredResult, null);
+    const reply = await f.assistant(1, [{ type: 'text', text: outcome }]);
+    await f.end(1);
+    const receipt = JSON.parse(String(f.state()?.payload)).chatDelivery;
+    const artifacts = f.store.reportedDeliveryArtifacts(f.run.id);
+    assert.equal(artifacts.links.MR!.length > 12000, true);
+    assert.equal(f.state()?.state, 'done');
+    assert.deepEqual(f.store.chatDeliveries(f.agent.id, 1, receipt.endSeq, reply.data.message.id), [
+      {
+        taskId: f.task.id,
+        resultId: f.report.resultId,
+        nativeDelivery: true,
+        deliveryText: outcome,
+        ...artifacts,
+      },
+    ]);
+    assert.deepEqual(
+      f.store.chatDeliveries(f.agent.id, 1, receipt.endSeq, 'different-message'),
+      [],
+    );
+    await f.repeatEnd(1);
+    await f.reload(true);
+    await f.pulse(120000);
+    assert.equal(f.counts().followups, 1);
+    assert.equal(
+      f.store
+        .taskDetail(f.task.id)
+        .events.filter(
+          (event) => event.kind === 'manager.delivered' && JSON.parse(event.data).resultId,
+        ).length,
+      1,
+    );
+    assert.equal(f.store.runResult(f.run.id)?.humanAcceptedAt, null);
+  } finally {
+    await f.close();
+  }
+});
+
+test('the first exact chat delivery query reconciles a persisted native reply after restart', async (t) => {
+  const f = await fixture(t, undefined, {}, undefined, true);
+  try {
+    await f.pulse();
+    await f.enter(1);
+    await f.review();
+    const outcome = await registerNativeDelivery(f, 1);
+    const final = await f.assistant(1, [{ type: 'text', text: outcome }]);
+    f.store.db.exec(`CREATE TRIGGER fail_native_chat_receipt BEFORE INSERT ON events
+      WHEN NEW.kind='manager.delivered' BEGIN SELECT RAISE(ABORT, 'Synthetic receipt failure'); END`);
+    await f.end(1);
+    assert.equal(f.state()?.state, 'pending');
+    f.store.db.exec('DROP TRIGGER fail_native_chat_receipt');
+    await f.reload(true);
+    const exact = { turn: 1, endSeq: f.events.at(-1).seq, messageId: final.data.message.id };
+    await f.waitForChatDelivery({ ...exact, messageId: 'wrong-reply' });
+    assert.equal(f.state()?.state, 'pending');
+    await f.waitForChatDelivery(exact);
+    assert.equal(f.state()?.state, 'done');
+    assert.equal(
+      f.store.chatDeliveries(f.agent.id, exact.turn, exact.endSeq, exact.messageId).length,
+      1,
+    );
+    assert.equal(f.counts().followups, 1);
+  } finally {
+    await f.close();
+  }
+});
+
+for (const [field, wrong, expected] of [
+  ['deliverSessionId', 'other-manager-session', 'unknown'],
+  ['deliverBindingId', 'previous-worker-binding', 'superseded'],
+  ['taskRevision', -1, 'superseded'],
+] as const) {
+  test(`native delivery rejects a receipt registered to a different ${field}`, async (t) => {
+    const f = await fixture(t, undefined, {}, undefined, true);
+    try {
+      await f.pulse();
+      await f.enter(1);
+      await f.review();
+      const outcome = await registerNativeDelivery(f, 1);
+      f.store.db
+        .prepare('UPDATE outbox SET payload=json_set(payload,?,?) WHERE id=?')
+        .run(`$.${field}`, wrong, `manager-event:delivery:${f.report.resultId}`);
+      await f.assistant(1, [{ type: 'text', text: outcome }]);
+      await f.end(1);
+      await f.reload(true);
+      await f.pulse(120_000);
+      assert.equal(f.state()?.state, expected);
+      assert.equal(f.store.taskDetail(f.task.id).deliveredResult, null);
+      assert.equal(f.counts().followups, 1);
+    } finally {
+      await f.close();
+    }
+  });
+}
+
+test('a completed native turn with visible interrupted text does not re-send a registered handoff', async (t) => {
+  const f = await fixture(t, undefined, {}, undefined, true);
+  try {
+    await f.pulse();
+    await f.enter(1);
+    await f.review();
+    const outcome = await registerNativeDelivery(f, 1);
+    await f.assistant(1, [{ type: 'text', text: outcome }], 'max-tokens', true);
+    await f.end(1);
+    assert.equal(f.state()?.state, 'unknown');
+    await f.reload(true);
+    await f.pulse(120_000);
+    assert.equal(f.state()?.state, 'unknown');
+    assert.equal(f.counts().followups, 1);
+  } finally {
+    await f.close();
+  }
+});
+
+test('a persisted clean native turn without a final can authorize one new attempt after restart', async (t) => {
+  const f = await fixture(t, undefined, {}, undefined, true);
+  try {
+    await f.pulse();
+    await f.enter(1);
+    await f.review();
+    const outcome = await registerNativeDelivery(f, 1);
+    f.events.push({
+      type: 'turn/end',
+      seq: f.events.length,
+      time: Date.now(),
+      data: { turn: 1, reason: { kind: 'completed' } },
+    });
+    await f.checkpoint();
+    f.agent.cancel();
+    await f.reload(true);
+    await f.pulse();
+    assert.equal(JSON.parse(String(f.state()?.payload)).deliveryAttemptEnd.turn, 1);
+    assert.equal(f.counts().followups, 1);
+    await f.pulse(31_000);
+    await f.enter(2);
+    await f.assistant(2, [{ type: 'text', text: outcome }]);
+    await f.end(2);
+    assert.equal(f.state()?.state, 'done');
+    assert.equal(f.counts().followups, 2);
+  } finally {
+    await f.close();
+  }
+});
+
+for (const retryReply of [true, false])
+  test(`a native known-unsent handoff wakes only once (reply=${retryReply})`, async (t) => {
+    const f = await fixture(t, undefined, {}, undefined, true);
+    try {
+      await f.pulse();
+      await f.enter(1);
+      await f.review();
+      const outcome = await registerNativeDelivery(f, 1);
+      await f.end(1);
+      assert.equal(f.state()?.state, 'pending');
+      await f.reload(true);
+      await f.pulse(31_000);
+      await f.enter(2);
+      if (retryReply) await f.assistant(2, [{ type: 'text', text: outcome }]);
+      await f.end(2);
+      assert.equal(f.state()?.state, retryReply ? 'done' : 'unknown');
+      await f.repeatEnd(2);
+      await f.reload(true);
+      await f.pulse(120000);
+      assert.equal(f.counts().followups, 2);
+      assert.equal(f.counts().dispatches, 0);
+    } finally {
+      await f.close();
+    }
+  });
+
 test('model failure after committed review supplements final delivery without executing Worker or review again', async (t) => {
   const f = await fixture(t);
   try {
@@ -366,7 +616,7 @@ test('model failure after committed review supplements final delivery without ex
     assert.equal(f.counts().followups, 2);
     await f.enter(2);
     const retryNotice = f.agent.lastMessage.content[0].text;
-    assert.ok(retryNotice.includes(f.resultLink()));
+    assert.match(retryNotice, /Call deliver with this taskId/);
     assert.doesNotMatch(retryNotice, /super-bot-file/);
     assert.equal(
       (await f.call('detail', { action: 'detail', taskId: f.task.id })).result.id,
@@ -376,7 +626,8 @@ test('model failure after committed review supplements final delivery without ex
       await assert.rejects(f.call(`forbidden-${action}`, { action, taskId: f.task.id }), {
         code: 'delivery-only',
       });
-    await f.assistant(2);
+    const outcome = await registerNativeDelivery(f, 2);
+    await f.assistant(2, [{ type: 'text', text: outcome }]);
     await f.end(2);
     assert.equal(f.state()?.state, 'done');
     assert.ok(JSON.parse(String(f.state()?.payload)).chatDelivery.messageId);
@@ -386,29 +637,6 @@ test('model failure after committed review supplements final delivery without ex
     assert.equal(f.store.db.prepare('SELECT count(*) AS n FROM reviews').get()?.n, 1);
     assert.equal(f.store.db.prepare('SELECT count(*) AS n FROM runs').get()?.n, 1);
     assert.equal(f.store.runResult(f.run.id)?.humanAcceptedAt, null);
-  } finally {
-    await f.close();
-  }
-});
-
-test('DF-13 a selected delivery checks its own durable receipt even behind more than fifty newer rows', async (t) => {
-  const f = await fixture(t);
-  try {
-    await f.pulse();
-    await f.enter(1);
-    await f.review();
-    await f.assistant(1);
-    f.setFlush('false');
-    await f.end(1);
-    assert.equal(f.state()?.state, 'pending');
-    t.mock.timers.setTime(Date.now() + 1);
-    for (let i = 0; i < 51; i++)
-      f.store.enqueueManager(f.bot.id, `later:${i}`, 'Later lower-priority notice', null);
-    f.setFlush('ok');
-    await f.pulse();
-    assert.equal(f.state()?.state, 'done');
-    assert.match(f.agent.lastMessage.source.eventId, /^manager-event:later:/);
-    assert.equal(f.counts().dispatches, 0);
   } finally {
     await f.close();
   }
@@ -428,7 +656,7 @@ test('the original review turn can deliver without an extra wake, but never befo
       text: '两项事实已写好并回读。',
       links,
     });
-    const reply = await f.assistant(1, [{ type: 'text', text: delivery.markdown }]);
+    const reply = await f.assistant(1, [{ type: 'text', text: delivery.text }]);
     // An adapter observing the same turn/end may begin waiting before the Manager listener runs.
     let settled = false;
     const view = f.waitForChatDelivery().then(() => {
@@ -466,7 +694,15 @@ test('the original review turn can deliver without an extra wake, but never befo
     assert.equal(f.durable[receipt.seq].data.message.id, receipt.messageId);
     assert.equal(f.durable[receipt.endSeq].data.reason.kind, 'completed');
     const coordinates = [f.agent.id, receipt.turn, receipt.endSeq] as const;
-    const artifacts = [{ taskId: f.task.id, resultId: f.report.resultId, links }];
+    const artifacts = [
+      {
+        taskId: f.task.id,
+        resultId: f.report.resultId,
+        links,
+        nativeDelivery: true,
+        deliveryText: delivery.text,
+      },
+    ];
     assert.deepEqual(f.store.chatDeliveries(...coordinates), artifacts);
     assert.deepEqual(f.store.chatDeliveries(...coordinates, receipt.messageId), artifacts);
     assert.deepEqual(f.store.chatDeliveries(...coordinates, 'another-reply'), []);
@@ -523,6 +759,7 @@ async function undeliveredUpdate(f: DeliveryFixture) {
   await f.pulse();
   await f.enter(1);
   await f.review();
+  await registerNativeDelivery(f, 1);
   await f.assistant(1);
   await f.end(1);
   const taskId = f.task.id,
@@ -668,15 +905,17 @@ for (const mode of ['false', 'throw'] as const)
       await f.pulse();
       await f.enter(1);
       await f.review();
+      await registerNativeDelivery(f, 1);
       await f.assistant(1);
       f.setFlush(mode);
       await f.end(1);
       assert.equal(f.state()?.state, 'pending');
       assert.equal(f.durable.length, 0);
       await f.pulse();
-      assert.equal(f.state()?.state, 'pending');
+      assert.equal(f.state()?.state, 'unknown');
       assert.equal(f.counts().followups, 1);
       f.setFlush('ok');
+      await f.checkpoint();
       await f.reload(true);
       await f.pulse(30000);
       assert.equal(f.state()?.state, 'done');
@@ -747,6 +986,7 @@ test('flush succeeds then SQLite receipt fails: actual reopen reconciles the dur
     await f.pulse();
     await f.enter(1);
     await f.review();
+    await registerNativeDelivery(f, 1);
     f.store.db.exec(
       "CREATE TRIGGER fail_chat_receipt BEFORE INSERT ON events WHEN NEW.kind='manager.delivered' BEGIN SELECT RAISE(ABORT,'chat receipt fault'); END",
     );
@@ -786,6 +1026,7 @@ test('a persisted visible final with no durable turn/end is uncertain, not blind
     await f.pulse();
     await f.enter(1);
     await f.review();
+    await registerNativeDelivery(f, 1);
     await f.assistant(1);
     await f.checkpoint();
     f.agent.cancel();
@@ -839,7 +1080,8 @@ test('Bot queries are allowed normally but denied throughout delivery-only recov
       }),
       { code: 'delivery-only' },
     );
-    await f.assistant(2);
+    const outcome = await registerNativeDelivery(f, 2);
+    await f.assistant(2, [{ type: 'text', text: outcome }]);
     await f.end(2);
     assert.equal(f.state()?.state, 'done');
     assert.equal(f.guard('bash', { command: 'pwd', timeoutMs: 1000 }), undefined);
@@ -856,6 +1098,7 @@ for (const kind of ['interrupted', 'forked', 'error'] as const)
       await f.pulse();
       await f.enter(1);
       await f.review();
+      await registerNativeDelivery(f, 1);
       await f.assistant(1);
       await f.emit('turn/end', {
         turn: 1,
@@ -894,37 +1137,15 @@ test('reinstalling while an old delivery Agent is still active restores read-onl
       }),
       { code: 'delivery-only' },
     );
-    await f.assistant(2);
+    const outcome = await registerNativeDelivery(f, 2);
+    await f.assistant(2, [{ type: 'text', text: outcome }]);
     await f.end(2);
-    assert.equal(f.state()?.state, 'done');
+    assert.equal(f.state()?.state, 'unknown');
     assert.equal(f.counts().dispatches, 0);
   } finally {
     await f.close();
   }
 });
-
-for (const busy of ['running', 'user-inbox'] as const)
-  test(`delivery reconciliation rechecks ${busy} after asynchronous persistence before claiming a wake`, async (t) => {
-    const f = await fixture(t, true);
-    try {
-      await f.pulse();
-      await f.enter(1);
-      await f.review();
-      await f.end(1, false);
-      f.setFlush('blocked');
-      const pumping = f.pulse();
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      if (busy === 'running') f.agent.status = 'running';
-      else f.agent.inbox.nextTurn.push({ id: 'real-user-pending' });
-      f.unblockFlush();
-      await pumping;
-      assert.equal(f.counts().followups, 1);
-      assert.equal(f.state()?.state, 'pending');
-      assert.equal(f.guard('bash', { command: 'pwd', timeoutMs: 1000 }), undefined);
-    } finally {
-      await f.close();
-    }
-  });
 
 test('a Review binds delivery to native call order, never an earlier linked final even when wall clock moves backward', async (t) => {
   const f = await fixture(t);
@@ -986,9 +1207,10 @@ test('a retained native Inbox delivery restores its read-only scope without a se
       }),
       { code: 'delivery-only' },
     );
-    await f.assistant(2);
+    const outcome = await registerNativeDelivery(f, 2);
+    await f.assistant(2, [{ type: 'text', text: outcome }]);
     await f.end(2);
-    assert.equal(f.state()?.state, 'done');
+    assert.equal(f.state()?.state, 'unknown');
     assert.equal(
       f.guard('bash', { command: 'pwd', timeoutMs: 1000 }),
       undefined,
@@ -1153,325 +1375,6 @@ test('revoking the Manager prevents every query tool as well as ledger mutations
   }
 });
 
-for (const variant of ['missing', 'shortened'])
-  test(`${variant} delivery links cannot cause unbounded wakes across turns and ledger reopen`, async (t) => {
-    const f = await fixture(t);
-    try {
-      await f.pulse();
-      await f.enter(1);
-      await f.review();
-      await f.end(1);
-      let turn = 1;
-      for (let n = 0; n < 8; n++) {
-        await f.pulse(120000);
-        if (f.agent.status === 'running') {
-          await f.enter(++turn);
-          await f.assistant(turn, [
-            {
-              type: 'text',
-              text:
-                variant === 'missing'
-                  ? '成果已完成，稍后请查看工作面板。'
-                  : `已完成 [文件](/api/super-bot-file?resultId=${f.report.resultId}) [成果](#super-bot-task=${f.task.id})`,
-            },
-          ]);
-          await f.end(turn);
-        }
-        await f.reload(true);
-      }
-      assert.equal(
-        f.counts().followups,
-        4,
-        'one original review wake plus at most three delivery-only wakes',
-      );
-      assert.equal(f.state()?.state, 'unknown');
-      assert.match(f.store.managerInfo(f.bot.id).problem?.message ?? '', /交付.*3|3.*交付/);
-      const problem = f.store.managerInfo(f.bot.id).problem;
-      await f.pulse(3600000);
-      await f.reload(true);
-      await f.pulse();
-      assert.deepEqual(f.store.managerInfo(f.bot.id).problem, problem);
-      assert.equal(f.counts().followups, 4);
-      // A later actual reply can satisfy the obligation; exhaustion does not fabricate delivery or block proof.
-      await f.emit('turn/start', { turn: ++turn });
-      await f.assistant(turn);
-      await f.end(turn);
-      assert.equal(f.state()?.state, 'done');
-      assert.equal(f.counts().followups, 4);
-    } finally {
-      await f.close();
-    }
-  });
-
-test('a different port or a root-relative native path requires a fresh exact Web link', async (t) => {
-  const f = await fixture(t);
-  try {
-    await f.pulse();
-    await f.enter(1);
-    await f.review();
-    const url = `https://example.test/#super-bot-task=${f.task.id}&resultId=${f.report.resultId}`;
-    await f.assistant(1, [
-      {
-        type: 'text',
-        text: `[成果](${url.replace('https://example.test', '')}) [成果](${url.replace('https://example.test', 'http://127.0.0.1:49999')})`,
-      },
-    ]);
-    await f.end(1);
-    assert.equal(f.state()?.state, 'pending');
-    await f.pulse();
-    await f.enter(2);
-    await f.assistant(2, [{ type: 'text', text: `[查看完整交付](${url})` }]);
-    await f.end(2);
-    assert.equal(f.state()?.state, 'done');
-  } finally {
-    await f.close();
-  }
-});
-
-test('the exact result link from detail is sufficient even with an attached file', async (t) => {
-  const f = await fixture(t);
-  try {
-    await f.pulse();
-    await f.enter(1);
-    await f.review();
-    const detail = await f.call('detail', { action: 'detail', taskId: f.task.id });
-    assert.equal(detail.delivery.chatMarkdown, f.resultLink());
-    assert.equal(detail.delivery.files.length, 1);
-    await f.assistant(1, [{ type: 'text', text: detail.delivery.chatMarkdown }]);
-    await f.end(1);
-    assert.equal(f.state()?.state, 'done');
-    assert.equal(f.counts().followups, 1);
-  } finally {
-    await f.close();
-  }
-});
-
-test('duplicate turn/end callbacks and reload preserve backoff and never wake twice for the same ended input', async (t) => {
-  const f = await fixture(t);
-  try {
-    await f.pulse();
-    await f.enter(1);
-    await f.review();
-    await f.end(1);
-    await f.pulse();
-    await f.enter(2);
-    await f.assistant(2, [{ type: 'text', text: '已完成，未附链接。' }]);
-    await f.end(2);
-    const deadline = JSON.parse(String(f.state()?.payload)).nextAttemptAt;
-    await f.repeatEnd(2);
-    await f.reload(true);
-    assert.equal(JSON.parse(String(f.state()?.payload)).nextAttemptAt, deadline);
-    await f.pulse(29000);
-    assert.equal(f.counts().followups, 2);
-    await f.pulse(1000);
-    assert.equal(f.counts().followups, 3);
-    await f.repeatEnd(2);
-    await f.pulse(60000);
-    assert.equal(f.counts().followups, 3);
-    assert.equal(f.state()?.state, 'sending');
-    await f.enter(3);
-    await f.assistant(3);
-    await f.end(3);
-    assert.equal(f.state()?.state, 'done');
-  } finally {
-    await f.close();
-  }
-});
-
-for (const delivered of [false, true])
-  test(`legacy pending attempt 14 is reconciled without a fresh wake (delivered=${delivered})`, async (t) => {
-    const f = await fixture(t);
-    try {
-      await f.pulse();
-      await f.enter(1);
-      await f.review();
-      await f.end(1);
-      await f.pulse();
-      await f.enter(2);
-      if (delivered) await f.assistant(2);
-      // Durable native end, but simulate a crash before its adapter callback / old version requeue.
-      f.events.push({
-        type: 'turn/end',
-        data: { turn: 2, reason: { kind: 'completed' } },
-        seq: f.events.length,
-        time: Date.now(),
-      });
-      await f.checkpoint();
-      f.store.db
-        .prepare("UPDATE outbox SET state='pending',attempts=14 WHERE id=?")
-        .run(`manager-event:delivery:${f.report.resultId}`);
-      await f.reload(true);
-      await f.pulse();
-      assert.equal(f.state()?.state, delivered ? 'done' : 'unknown');
-      assert.equal(f.counts().followups, 2);
-      const problem = f.store.managerInfo(f.bot.id).problem;
-      for (let n = 0; n < 3; n++) {
-        await f.pulse(3600000);
-        await f.reload(true);
-      }
-      assert.equal(f.counts().followups, 2);
-      assert.deepEqual(f.store.managerInfo(f.bot.id).problem, problem);
-    } finally {
-      await f.close();
-    }
-  });
-
-for (const variant of [
-  'wrong-task',
-  'file-only',
-  'wrong-path',
-  'query',
-  'bare-identifiers',
-  'wrong-explicit-result',
-  'empty-explicit-result',
-  'duplicate-explicit-result',
-  'fenced-code',
-  'inline-code',
-  'external-host',
-  'only-text',
-  'image',
-] as const)
-  test(`${variant} cannot masquerade as a linked delivery`, async (t) => {
-    const f = await fixture(t);
-    try {
-      await f.pulse();
-      await f.enter(1);
-      await f.review();
-      const wrong = '00000000-0000-0000-0000-000000000000';
-      const text =
-        variant === 'wrong-task'
-          ? f.text().replaceAll(f.task.id, 'another-task')
-          : variant === 'file-only'
-            ? f.fileLink()
-            : variant === 'wrong-path'
-              ? f.text().replace('/#super-bot-task', '/other#super-bot-task')
-              : variant === 'query'
-                ? f.text().replace('/#super-bot-task', '/?unrelated=1#super-bot-task')
-                : variant === 'bare-identifiers'
-                  ? `已完成 resultId=${f.report.resultId} taskId=${f.task.id}`
-                  : variant === 'fenced-code'
-                    ? `成果链接如下\n\`\`\`md\n${f.text()}\n\`\`\``
-                    : variant === 'inline-code'
-                      ? f
-                          .text()
-                          .split('\n')
-                          .map((line) => `\`${line}\``)
-                          .join('\n')
-                      : variant === 'external-host'
-                        ? f.text().replaceAll('https://example.test', 'https://elsewhere.test')
-                        : variant === 'only-text'
-                          ? f.text().replaceAll(/\[([^\]]+)\]\(([^)]+)\)/g, '\\[$1\\]（$2）')
-                          : variant === 'image'
-                            ? f.text().replaceAll('[', '![')
-                            : variant === 'wrong-explicit-result'
-                              ? f
-                                  .text()
-                                  .replace(`&resultId=${f.report.resultId})`, `&resultId=${wrong})`)
-                              : variant === 'empty-explicit-result'
-                                ? f.text().replace(`&resultId=${f.report.resultId})`, '&resultId=)')
-                                : f
-                                    .text()
-                                    .replace(
-                                      `&resultId=${f.report.resultId})`,
-                                      `&resultId=${f.report.resultId}&resultId=${wrong})`,
-                                    );
-      await f.assistant(1, [{ type: 'text', text }]);
-      await f.end(1);
-      assert.equal(f.state()?.state, 'pending');
-    } finally {
-      await f.close();
-    }
-  });
-
-test('DF-14 registered deliver succeeds but the native final must contain the exact result link', async (t) => {
-  const f = await fixture(t);
-  try {
-    await f.pulse();
-    await f.enter(1);
-    await f.review();
-    assert.equal(f.state()?.state, 'pending');
-    const args = {
-      action: 'deliver',
-      taskId: f.task.id,
-      resultId: f.report.resultId,
-      text: '两项事实已写好；检查通过，真实模型质量未验证。',
-    };
-    const first = await f.call('deliver', args);
-    assert.equal(f.state()?.state, 'pending');
-    assert.equal(JSON.parse(String(f.state()?.payload)).chatDelivery, undefined);
-    assert.deepEqual(first.delivery.files, [
-      { name: 'result.md', url: `/api/super-bot-file?resultId=${f.report.resultId}&index=0` },
-    ]);
-    assert.equal(
-      first.delivery.workUrl,
-      `/#super-bot-task=${f.task.id}&resultId=${f.report.resultId}`,
-    );
-    assert.equal(first.delivery.humanAcceptanceRequired, true);
-    assert.match(f.prompt(), /Reply in this conversation with the returned delivery\.markdown/);
-    assert.doesNotMatch(f.prompt(), /delivery\.(?:workUrl|files)/);
-    assert.equal(first.delivery.resultLink, f.resultLink());
-    assert.equal(first.delivery.markdown, `${args.text}\n\n${f.resultLink()}`);
-    assert.deepEqual(await f.call('deliver', args), first);
-    assert.deepEqual(await f.call('deliver-again', args), first);
-    await assert.rejects(f.call('deliver', { ...args, text: 'different' }), {
-      code: 'idempotency-conflict',
-    });
-    // A tool response may be hidden inside the native turn's process.
-    await f.assistant(1, [{ type: 'text', text: '请查看上面的交付卡片。' }]);
-    await f.end(1);
-    assert.notEqual(f.state()?.state, 'done', '工具成功但最终回复缺少成果链接，交付义务仍应存在');
-    await f.pulse();
-    await f.enter(2);
-    await f.assistant(2, [{ type: 'text', text: first.delivery.markdown }]);
-    await f.end(2);
-    assert.equal(f.state()?.state, 'done');
-    assert.equal(f.counts().followups, 2);
-    assert.equal(f.counts().dispatches, 0);
-    assert.equal(
-      f.store
-        .taskDetail(f.task.id)
-        .events.filter(
-          (e: any) =>
-            e.kind === 'manager.delivered' && JSON.stringify(e).includes(String(f.report.resultId)),
-        ).length,
-      1,
-    );
-    assert.equal(f.store.runResult(f.run.id)?.humanAcceptedAt, null);
-    await f.reload(true);
-    assert.deepEqual(await f.call('deliver-after-reopen', args), first);
-  } finally {
-    await f.close();
-  }
-});
-
-test('DF-14 Markdown reference definitions in a different native text block do not create a link', async (t) => {
-  const f = await fixture(t);
-  try {
-    await f.pulse();
-    await f.enter(1);
-    await f.review();
-    const file = f.fileLink(),
-      work = f.resultLink();
-    const destination = work.slice(work.indexOf('(') + 1, -1);
-    await f.assistant(1, [
-      { type: 'text', text: `${file}\n[查看完整交付][result]` },
-      { type: 'text', text: `\n[result]: ${destination}` },
-    ]);
-    await f.end(1);
-    assert.equal(f.state()?.state, 'pending');
-    await f.pulse();
-    await f.enter(2);
-    await f.assistant(2, [
-      { type: 'text', text: file },
-      { type: 'text', text: work },
-    ]);
-    await f.end(2);
-    assert.equal(f.state()?.state, 'done');
-  } finally {
-    await f.close();
-  }
-});
-
 test('a filename containing Markdown punctuation stays in the exact result rather than the reply', async (t) => {
   const f = await fixture(t, undefined, {}, 'result]draft.md');
   try {
@@ -1484,9 +1387,10 @@ test('a filename containing Markdown punctuation stays in the exact result rathe
       resultId: f.report.resultId,
       text: '合成文件',
     });
-    assert.equal(delivery.files[0].name, 'result]draft.md');
-    assert.equal(delivery.markdown, `合成文件\n\n${f.resultLink()}`);
-    await f.assistant(1, [{ type: 'text', text: delivery.markdown }]);
+    assert.equal(delivery.files, undefined);
+    assert.equal(delivery.text, '合成文件');
+    assert.match(f.store.taskDetail(f.task.id).result!.evidence[0]!.path, /result\]draft\.md$/);
+    await f.assistant(1, [{ type: 'text', text: delivery.text }]);
     await f.end(1);
     assert.equal(f.store.taskDetail(f.task.id).chatDelivery?.state, 'delivered');
   } finally {
@@ -1494,119 +1398,15 @@ test('a filename containing Markdown punctuation stays in the exact result rathe
   }
 });
 
-test('DF-14 an explicit first delivery keeps an obligation and binds it to the native tool call', async (t) => {
-  const f = await fixture(t);
-  try {
-    await f.emit('turn/start', { turn: 1 });
-    await f.assistant(1);
-    await f.end(1);
-    await f.emit('turn/start', { turn: 2 });
-    const args = {
-      action: 'deliver',
-      taskId: f.task.id,
-      resultId: f.report.resultId,
-      text: '已回读成果',
-    };
-    await f.emit('tool/call', {
-      turn: 2,
-      step: 0,
-      name: 'super_bot_manage',
-      callId: 'first',
-      arguments: JSON.stringify(args),
-    });
-    const { delivery } = await f.call('first', args);
-    await f.end(2);
-    assert.equal(f.state()?.state, 'pending');
-    await f.emit('turn/start', { turn: 3 });
-    await f.assistant(3, [{ type: 'text', text: delivery.markdown }]);
-    await f.end(3);
-    assert.equal(f.state()?.state, 'done');
-    assert.equal(f.counts().followups, 0);
-    assert.equal(f.store.getTask(f.task.id).managerReviewed, false);
-    assert.equal(f.store.runResult(f.run.id)?.humanAcceptedAt, null);
-  } finally {
-    await f.close();
-  }
-});
-
-for (const complete of [false, true])
-  test(`DF-14 restart after the entered deliver tool (durable final=${complete})`, async (t) => {
-    const f = await fixture(t);
-    try {
-      await f.pulse();
-      await f.enter(1);
-      await f.review();
-      await f.end(1);
-      await f.pulse();
-      await f.enter(2);
-      const args = {
-        action: 'deliver',
-        taskId: f.task.id,
-        resultId: f.report.resultId,
-        text: '合成回包',
-      };
-      await f.emit('tool/call', {
-        turn: 2,
-        step: 0,
-        name: 'super_bot_manage',
-        callId: 'deliver',
-        arguments: JSON.stringify(args),
-      });
-      const first = await f.call('deliver', args);
-      await f.emit(
-        'tool/result',
-        {
-          turn: 2,
-          step: 0,
-          message: { content: [{ type: 'text', text: first.delivery.markdown }] },
-        },
-        'append',
-      );
-      if (complete) {
-        await f.assistant(2, [{ type: 'text', text: first.delivery.markdown }]);
-        f.events.push({
-          type: 'turn/end',
-          data: { turn: 2, reason: { kind: 'completed' } },
-          seq: f.events.length,
-          time: Date.now(),
-        });
-      }
-      await f.checkpoint();
-      assert.equal(f.state()?.state, 'entered');
-      f.agent.cancel();
-      await f.reload(true);
-      await f.pulse();
-      assert.equal(f.state()?.state, complete ? 'done' : 'unknown');
-      assert.equal(
-        f.store.taskDetail(f.task.id).chatDelivery?.state,
-        complete ? 'delivered' : 'uncertain',
-      );
-      assert.deepEqual(await f.call('deliver', args), first);
-      await f.reload(true);
-      await f.pulse(120000);
-      assert.equal(f.state()?.state, complete ? 'done' : 'unknown');
-      assert.equal(f.counts().followups, 2);
-      assert.equal(f.counts().dispatches, 0);
-      assert.equal(f.store.runResult(f.run.id)?.humanAcceptedAt, null);
-    } finally {
-      await f.close();
-    }
-  });
-
 for (const proof of ['tool-only', 'missing-index', 'legacy-files', 'historical-exact'] as const)
   test(`DF-14 rechecks a legacy receipt (${proof})`, async (t) => {
-    const f = await fixture(t);
+    const f = await fixture(t, undefined, {}, undefined, false);
     try {
       const visible = proof === 'legacy-files' || proof === 'historical-exact';
       await f.pulse();
       await f.enter(1);
       await f.review();
-      const { delivery } = await f.call('legacy', {
-        action: 'deliver',
-        taskId: f.task.id,
-        resultId: f.report.resultId,
-        text: '历史成果',
-      });
+      const delivery = { taskId: f.task.id, resultId: f.report.resultId, text: '历史成果' };
       const work =
         proof === 'historical-exact'
           ? f.resultLink()
@@ -1626,9 +1426,25 @@ for (const proof of ['tool-only', 'missing-index', 'legacy-files', 'historical-e
       f.agent.cancel();
       const old = { sessionId: f.agent.id, explicit: true, requestId: 'legacy', delivery };
       f.store.db
-        .prepare(`UPDATE outbox SET state='done',
-      payload=json_set(json_remove(payload,'$.exactResultLink'),'$.chatDelivery',json(?)) WHERE id=?`)
-        .run(JSON.stringify(old), `manager-event:delivery:${f.report.resultId}`);
+        .prepare(
+          `INSERT INTO outbox(id,kind,taskId,payload,createdAt,state) VALUES (?,'manager.notify',?,?,?,'done')`,
+        )
+        .run(
+          `manager-event:delivery:${f.report.resultId}`,
+          f.task.id,
+          JSON.stringify({
+            botId: f.bot.id,
+            taskId: f.task.id,
+            resultId: f.report.resultId,
+            taskRevision: f.task.taskRevision,
+            deliveryOnly: true,
+            reviewSessionId: f.agent.id,
+            reviewCallId: 'review',
+            chatDelivery: old,
+          }),
+          Date.now(),
+        );
+      f.store.db.prepare("DELETE FROM metadata WHERE key='native-delivery-cutover'").run();
       await f.reload(true);
       await f.pulse();
       assert.equal(f.state()?.state, visible ? 'done' : 'unknown');
@@ -1643,34 +1459,40 @@ for (const proof of ['tool-only', 'missing-index', 'legacy-files', 'historical-e
     }
   });
 
-test('DF-14 known delivery is checked without an extra wake at the hourly cap, with an accessible version while pending', async (t) => {
-  const f = await fixture(t, undefined, { managerWakesPerHour: 1 });
+test('an owner can ask for the historical exact entry without creating a new delivery', async (t) => {
+  const f = await fixture(t, undefined, {}, undefined, false);
   try {
-    assert.equal(f.store.taskDetail(f.task.id).chatDelivery?.state, 'awaiting-review');
-    await f.pulse();
-    await f.enter(1);
-    await f.review();
-    const { delivery } = await f.call('draft', {
+    const args = {
       action: 'deliver',
       taskId: f.task.id,
       resultId: f.report.resultId,
-      text: '已回读这份成果',
-    });
-    await f.assistant(1, [{ type: 'text', text: '链接尚未给出。' }]);
+      text: '历史成果',
+    };
+    await assert.rejects(f.call('unprompted', args), { code: 'historical-result' });
+    await ownerMessage(f, 1, '请找回原来那份成果。');
+    const lookup = await f.call('owner-lookup', args);
+    assert.equal(lookup.delivery.historicalDelivery, true);
+    assert.ok(lookup.delivery.markdown.includes(f.resultLink()));
+    assert.equal(f.state(), undefined);
+    await f.assistant(1, [{ type: 'text', text: lookup.delivery.markdown }]);
     await f.end(1);
+    assert.equal(f.state(), undefined);
+  } finally {
+    await f.close();
+  }
+});
+
+test('an already reviewed historical result does not wake the Manager from its old ready notice', async (t) => {
+  const f = await fixture(t, undefined, {}, undefined, false);
+  try {
+    await ownerMessage(f, 1, '请检查这份已有成果。');
+    await f.review();
+    await f.end(1);
+    assert.equal(f.store.managerEvent(f.ready.id)?.state, 'pending');
     await f.pulse();
-    assert.match(f.store.managerInfo(f.bot.id).problem?.message ?? '', /1 次上限/);
-    assert.match(f.store.taskDetail(f.task.id).chatDelivery?.reason ?? '', /每小时自动唤醒上限/);
-    assert.equal(f.store.taskDetail(f.task.id).result?.id, delivery.resultId);
-    assert.equal(f.store.taskDetail(f.task.id).chatDelivery?.state, 'pending');
-    await f.emit('turn/start', { turn: 2 });
-    await f.assistant(2, [{ type: 'text', text: delivery.markdown }]);
-    await f.end(2);
-    assert.equal(f.store.taskDetail(f.task.id).chatDelivery?.state, 'delivered');
-    assert.equal(f.counts().followups, 1);
-    assert.equal(f.store.managerInfo(f.bot.id).problem, null);
-    assert.equal(f.counts().dispatches, 0);
-    assert.equal(f.store.runResult(f.run.id)?.humanAcceptedAt, null);
+    assert.equal(f.store.managerEvent(f.ready.id)?.state, 'done');
+    assert.equal(f.counts().followups, 0);
+    assert.equal(f.state(), undefined);
   } finally {
     await f.close();
   }
@@ -1682,6 +1504,7 @@ test('DF-14 exact links whose bytes changed remain uncertain until the original 
     await f.pulse();
     await f.enter(1);
     await f.review();
+    await registerNativeDelivery(f, 1);
     writeFileSync(f.file, 'Different bytes');
     await f.assistant(1);
     await f.end(1);
@@ -1732,7 +1555,7 @@ test('DF-14 rejects foreign Bot, Task and native session and leaves an obsolete 
     });
     await f.call('deliver', args);
     await f.end(1);
-    await f.pulse();
+    await f.pulse(31_000);
     const input = f.agent.lastMessage;
     assert.equal(f.state()?.state, 'sending');
     await f.emitForeign(manager.requestedSessionId, 'user/message', input);
@@ -1904,9 +1727,9 @@ test('delivery-only recovery may call deliver for its own result only', async (t
     };
     const artifactLinks = { 方案: 'https://example.feishu.cn/docx/fixture' };
     await f.call('first', { ...args, links: artifactLinks });
-    await f.end(1, false);
+    await f.end(1);
     await f.reload();
-    await f.pulse();
+    await f.pulse(31_000);
     assert.equal(f.counts().followups, 2);
     await f.enter(2);
     await assert.rejects(
@@ -1929,14 +1752,8 @@ test('delivery-only recovery may call deliver for its own result only', async (t
     const value = await f.call('scoped', { ...args, text: '补交付' });
     assert.equal(value.delivery.resultId, f.report.resultId);
     assert.equal(f.state()?.state, 'entered');
-    await f.assistant(2, [{ type: 'text', text: '已交付。' }]);
+    await f.assistant(2, [{ type: 'text', text: args.text }]);
     await f.end(2);
-    assert.equal(f.state()?.state, 'pending');
-    await f.pulse(30000);
-    assert.equal(f.counts().followups, 3);
-    await f.enter(3);
-    await f.assistant(3, [{ type: 'text', text: value.delivery.markdown }]);
-    await f.end(3);
     assert.equal(f.state()?.state, 'done');
     assert.equal(f.counts().dispatches, 0);
     const delivered = f.store.taskDetail(f.task.id).deliveredResult;
@@ -1980,7 +1797,7 @@ test('only the current owner turn can patch its referenced formal result, and th
     };
     assert.equal(f.store.taskDetail(taskId).deliveredResult, null);
     await assert.rejects(f.call('notification', update), { code: 'human-message-required' });
-    await f.assistant(2, [{ type: 'text', text: delivery.markdown }]);
+    await f.assistant(2, [{ type: 'text', text: delivery.text }]);
     await f.end(2);
 
     await f.emit('turn/start', { turn: 3 });
@@ -1998,7 +1815,7 @@ test('only the current owner turn can patch its referenced formal result, and th
 
     await f.emit('turn/start', { turn: 4 });
     const owner = { kind: 'user', rpcId: 'owner' };
-    const workUrl = `https://example.test${delivery.workUrl}`;
+    const workUrl = `https://example.test/#super-bot-task=${taskId}&resultId=${resultId}`;
     await f.emit(
       'user/message',
       {

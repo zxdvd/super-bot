@@ -79,14 +79,30 @@ export async function smokeBotMemory({
     );
     const detail = await call(web, 'task.detail', { id: task.id, sessionId: bot.managerId });
     assert.equal(detail.result.humanAcceptedAt, null);
-    await wait(async () => {
+    const { current, session } = await wait(async () => {
       const s = await probe(web, 'inspect-session', bot.managerId);
+      const current = await call(web, 'task.detail', { id: task.id, sessionId: bot.managerId });
       return (
         s.status === 'idle' &&
         !s.pending &&
-        s.assistantTexts.some((text) => text.includes(pathToWork(task.id, detail.result.id)))
+        current.deliveredResult?.id === detail.result.id &&
+        current.chatDelivery?.state === 'delivered' && { current, session: s }
       );
     }, `original chat receives task ${label} result`);
+    const records = current.events.filter(
+      (event) =>
+        event.kind === 'manager.delivered' && JSON.parse(event.data).resultId === detail.result.id,
+    );
+    assert.equal(records.length, 1);
+    const { sessionId, turn, endSeq, messageId } = JSON.parse(records[0].data);
+    assert.equal(sessionId, bot.managerId);
+    const { deliveries } = await call(web, 'chat.delivery', { sessionId, turn, endSeq, messageId });
+    assert.deepEqual(
+      deliveries.map((entry) => [entry.taskId, entry.resultId]),
+      [[task.id, detail.result.id]],
+    );
+    assert.equal(deliveries[0].nativeDelivery, true);
+    assert.ok(session.assistantTexts.some((text) => text.includes(deliveries[0].deliveryText)));
     const worker = await probe(web, 'inspect-session', detail.binding.sessionId);
     const workerInput = worker.events.find(
       (e) => e.type === 'user/message' && e.data.source?.runId === detail.run.id,

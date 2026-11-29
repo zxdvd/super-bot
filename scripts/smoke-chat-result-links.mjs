@@ -11,6 +11,7 @@ import {
   artifactPrimary,
   artifactPortProbeGoal,
   artifactPortProbeTail,
+  artifactPortProbeText,
   artifactReference,
   artifactRevision,
   supplementalDoc,
@@ -81,33 +82,29 @@ export async function smokeChatResultLinks({
         current
       );
     }, 'native delivery receipt');
-  await wait(async () => {
-    const chat = await inspect();
-    return chat.status === 'idle' && chat.assistantTexts.includes('请查看上面的交付卡片。');
-  }, 'persisted linkless final after the registered deliver tool');
   const first = await detail(),
     id = first.result.id;
   const fragment = workPath(task.id, id);
-  assert.equal(first.chatDelivery.state, 'pending');
-  assert.equal(first.deliveredResult, null);
-  assert.deepEqual(receipts(first), []);
-  await say(`DF14_SHOW_RESULT:${task.id}`);
   const delivered = await awaitReceipt(id);
   assert.deepEqual(delivered.deliveredResult.links, artifactLinks);
   assert.equal(delivered.deliveredResult.primaryLink, artifactPrimary);
+  assert.equal(delivered.deliveredResult.deliveryText, artifactPortProbeText);
   const original = (await inspect()).assistantTexts.find((text) =>
-    text.includes(oldOrigin + fragment),
+    text.includes(artifactPortProbeTail),
   );
   assert.ok(original);
+  assert.ok(!original.includes(fragment));
   const [receipt] = receipts(delivered);
+  assert.equal(JSON.parse(receipt.data).nativeDelivery, true);
   assert.deepEqual(runIds(delivered), [first.run.id]);
   const oldFile = oldOrigin + filePath(id);
   assert.ok(
     !original.includes(oldFile),
-    'compact native delivery links to the whole result, without listing evidence files',
+    'the final reply leaves attachment routing to the native delivery entry',
   );
   const firstBytes = Buffer.from(await (await host.get(filePath(id))).arrayBuffer());
   assert.equal(sha256(firstBytes), first.result.evidence[0].sha256);
+  await say(`CHAT_LINK_MARKDOWN:[旧版成果链接](${oldOrigin}${fragment})`);
   await stop('desktop');
   host = await launch('desktop', 'restarted');
   assert.notEqual(host.base, oldOrigin);
@@ -289,20 +286,16 @@ export async function smokeChatResultLinks({
       assert.equal(new URL(page.url()).origin, host.base);
       assert.equal(new URL(page.url()).hash, workPath(task.id, resultId).slice(1));
     };
-    const replyItems = flow.getByRole('group', { name: '交付物', exact: true }).first();
+    const replyItems = flow.getByRole('group', { name: '交付入口', exact: true }).first();
     await replyItems.waitFor();
-    const moreItems = replyItems.locator('summary');
     const primary = replyItems.getByRole('link', { name: artifactPrimary, exact: true });
     assert.ok(await primary.isVisible());
     assert.equal(await primary.getAttribute('href'), artifactLinks[artifactPrimary]);
-    assert.equal(await replyItems.locator('details').getAttribute('open'), null);
-    await moreItems.click();
-    for (const [name, href] of Object.entries(artifactLinks)) {
-      assert.equal(
-        await replyItems.getByRole('link', { name, exact: true }).getAttribute('href'),
-        href,
-      );
-    }
+    assert.equal(
+      await replyItems.getByRole('link', { name: '查看完整交付' }).getAttribute('href'),
+      fragment,
+    );
+    assert.equal(await replyItems.getByRole('link').count(), 2);
     assert.equal(await replyItems.locator(`a[href="${artifactReference}"]`).count(), 0);
     await openWorkTask();
     await artifacts.waitFor();
@@ -386,9 +379,7 @@ export async function smokeChatResultLinks({
     );
     const patched = { ...artifactLinks, '飞书文档 · 联调纪要': supplementalDoc };
     await artifacts.getByRole('link', { name: '飞书文档 · 联调纪要' }).waitFor({ timeout: 10000 });
-    await replyItems
-      .locator(`a[href="${supplementalDoc}"]`)
-      .waitFor({ state: 'attached', timeout: 10000 });
+    assert.equal(await replyItems.locator(`a[href="${supplementalDoc}"]`).count(), 0);
     await assertArtifacts(patched);
     assert.equal(await card.evaluate((element) => element.isConnected), true);
     assert.equal(await collapse.getAttribute('aria-expanded'), 'true');
@@ -451,6 +442,10 @@ export async function smokeChatResultLinks({
       const current = await detail();
       return current.task.managerReviewed && current.result && current.result.id !== id && current;
     }, 'second Worker Run on the same task');
+    await wait(
+      async () => (await inspect()).stalled,
+      'revised delivery is registered before the final reply',
+    );
     const rejections = revised.events.filter((event) => event.kind === 'result.rejected');
     assert.deepEqual(
       rejections.map((event) => JSON.parse(event.data).resultId),
@@ -470,8 +465,7 @@ export async function smokeChatResultLinks({
     await pending.click();
     await assertReview(pending.locator('xpath=..'), nextId, artifactRevision.checks);
     await pending.click();
-    await wait(async () => (await inspect()).status === 'idle', 'second candidate turn done');
-    await say(`DF14_SHOW_RESULT:${task.id}`);
+    await probe(host, 'release-stalled-model', bot.managerId);
     await awaitReceipt(nextId);
     await artifacts.getByRole('link', { name: '飞书文档 · 修订版方案' }).waitFor();
     await assertArtifacts(artifactRevision.links);
@@ -485,9 +479,9 @@ export async function smokeChatResultLinks({
     assert.equal(await resultCard.getByText(artifactDeliveryText, { exact: false }).count(), 0);
     await screenshot('delivery-links-latest.png');
     await close();
-    const freshLink = host.base + workPath(task.id, nextId);
+    const freshLink = workPath(task.id, nextId);
 
-    await openResult(link(oldOrigin + fragment), id);
+    await openResult(link(fragment), id);
     await drawer.getByRole('heading', { name: '历史成果 · 只读' }).waitFor();
     await drawer.getByText('这份成果已被新版替代。', { exact: true }).waitFor();
     await workerReport.click();
@@ -573,25 +567,21 @@ export async function smokeChatResultLinks({
       .waitFor();
     await drawer.getByRole('textbox', { name: '回答', exact: true }).waitFor();
     await close();
-    const desktopRelative = await rootRelative(host, flow, bot.managerId, 'RC5_ROOT');
+    const desktopRelative = await rootRelative(host, flow, bot.managerId, 'DESKTOP_ROOT');
     const webBot = await makeBot(web, 'WEB_ROOT_PROBE');
     await probe(web, 'select-test-model', webBot.managerId);
     const webBrowser = await openBrowserChat(web, webBot.name);
     await probe(web, 'native-prompt', webBot.managerId, artifactGoal);
-    const webLinks = webBrowser.flow.getByRole('group', { name: '交付物', exact: true });
-    await webLinks.getByRole('link', { name: artifactPrimary, exact: true }).waitFor();
-    await webLinks.locator('summary').click({ timeout: 15000 });
-    for (const [name, href] of Object.entries(artifactLinks)) {
-      assert.equal(
-        await webLinks.getByRole('link', { name, exact: true }).getAttribute('href'),
-        href,
-      );
-    }
+    const webLinks = webBrowser.flow.getByRole('group', { name: '交付入口', exact: true });
+    const webPrimary = webLinks.getByRole('link', { name: artifactPrimary, exact: true });
+    await webPrimary.waitFor();
+    assert.equal(await webPrimary.getAttribute('href'), artifactLinks[artifactPrimary]);
+    assert.equal(await webLinks.getByRole('link').count(), 2);
     await webBrowser.flow.getByRole('link', { name: '查看完整交付', exact: true }).click();
     const webDrawer = webBrowser.page.getByRole('dialog', { name: '任务详情' });
     await webDrawer.getByRole('heading', { name: artifactGoal, exact: true }).waitFor();
     await webDrawer.getByRole('button', { name: '关闭任务详情' }).click();
-    const webRelative = await rootRelative(web, webBrowser.flow, webBot.managerId, 'RC1_ROOT');
+    const webRelative = await rootRelative(web, webBrowser.flow, webBot.managerId, 'WEB_ROOT');
     await webBrowser.context.close();
     await page.bringToFront();
 
@@ -737,7 +727,7 @@ export async function smokeChatResultLinks({
       ),
     );
     console.log(
-      `PASS rc.1/rc.5 root-relative work links become file controls; question, scope, pairing, auth, exactly two Runs and receipts; ${JSON.stringify(runtime)}`,
+      `PASS Desktop/Web root-relative controls, question scope, pairing, auth, and exactly two Runs and receipts; ${JSON.stringify(runtime)}`,
     );
   } catch (error) {
     throw new Error(String(error).replace(/([?&]token=)[^\s"']+/g, '$1<redacted>'));

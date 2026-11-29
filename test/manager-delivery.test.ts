@@ -82,6 +82,8 @@ for (const variant of ['worker', 'manager', 'clear', 'replace'] as const)
           taskId: task.id,
           resultId,
           links: expectedLinks,
+          nativeDelivery: true,
+          deliveryText: delivery.text,
           ...(primary ? { primaryLink: primary } : {}),
         },
       ]);
@@ -144,6 +146,20 @@ test('formal delivery inherits the exact ready links without resubmitting the UR
         undefined,
         'the ready report supplies the original URL',
       );
+      if (!useDeliver) {
+        assert.throws(
+          () =>
+            store.managerNotificationDelivered(eventId, sessionId, {
+              turn: 1,
+              seq: 2,
+              endSeq: 3,
+              messageId: 'visible',
+            }),
+          { code: 'result-stale' },
+        );
+        assert.equal(store.taskDetail(task.id).deliveredResult, null);
+        continue;
+      }
       store.managerNotificationDelivered(eventId, sessionId, {
         turn: 1,
         seq: 2,
@@ -330,7 +346,7 @@ test('latest formal delivery stays visible throughout rework, with no links inhe
     assert.deepEqual(pending.deliveredResult?.links, { MR: mr });
     assert.throws(() => patch(firstId), { code: 'result-stale' });
     store.managerReview(
-      'legacy-review',
+      'review-new-version',
       bot.id,
       task.id,
       pending.task.rowVersion,
@@ -338,9 +354,14 @@ test('latest formal delivery stays visible throughout rework, with no links inhe
       'human',
       '新版本已检查',
     );
+    store.managerDeliver('new-version', bot.id, sessionId, 'new-version', {
+      taskId: task.id,
+      resultId: secondId,
+      text: '新版已回读',
+    });
     prove(secondId, 2);
     assert.equal(store.taskDetail(task.id).deliveredResult?.id, secondId);
-    assert.equal(store.taskDetail(task.id).deliveredResult?.deliveryText, undefined);
+    assert.equal(store.taskDetail(task.id).deliveredResult?.deliveryText, '新版已回读');
     assert.deepEqual(store.taskDetail(task.id).deliveredResult?.links, {});
     assert.deepEqual(
       patch(secondId),
@@ -450,60 +471,6 @@ test('Review and its delivery obligation commit or roll back together and retry 
   }
 });
 
-test('delivery attempts enforce persistent 30/60 second backoff and a three-wake cap at claim time', (t) => {
-  t.mock.timers.enable({ apis: ['Date'], now: 100000 });
-  const store = new Store(':memory:');
-  try {
-    const f = fixture(store);
-    store.managerReview(
-      'review',
-      f.bot.id,
-      f.task.id,
-      store.getTask(f.task.id).rowVersion,
-      f.result.resultId!,
-      'human',
-      'Read evidence',
-    );
-    const id = `manager-event:delivery:${f.result.resultId}`;
-    for (let n = 0; n < 3; n++) {
-      assert.equal(store.claimManagerEvent(id, `delivery-${n}`, '{}'), true);
-      store.managerEventEntered(id, `delivery-${n}`);
-      const proof = { sessionId: f.manager.requestedSessionId, turn: n + 1, endSeq: 10 + n };
-      store.managerDeliveryAttemptEnded(id, `delivery-${n}`, proof);
-      const before = store.db.prepare('SELECT state,payload FROM outbox WHERE id=?').get(id);
-      store.managerDeliveryAttemptEnded(id, `delivery-${n}`, proof);
-      store.managerEventUnknown(id);
-      store.resetUnconfirmedManagerEvents();
-      assert.deepEqual(
-        store.db.prepare('SELECT state,payload FROM outbox WHERE id=?').get(id),
-        before,
-        'duplicate end/reset cannot reset the retry deadline',
-      );
-      assert.equal(store.claimManagerEvent(id, 'too-soon', '{}'), false);
-      if (n < 2) {
-        assert.ok(!store.pendingManagerEvents(f.bot.id).some((item) => item.id === id));
-        t.mock.timers.tick(30000 * 2 ** n - 1);
-        assert.equal(store.claimManagerEvent(id, 'still-too-soon', '{}'), false);
-        t.mock.timers.tick(1);
-        assert.ok(store.pendingManagerEvents(f.bot.id).some((item) => item.id === id));
-      }
-    }
-    assert.equal(store.managerWakeCount(f.bot.id, 0), 3);
-    assert.equal(store.db.prepare('SELECT attempts FROM outbox WHERE id=?').get(id)?.attempts, 3);
-    assert.equal(store.db.prepare('SELECT state FROM outbox WHERE id=?').get(id)?.state, 'unknown');
-    const problem = store.managerInfo(f.bot.id).problem;
-    assert.match(problem?.message ?? '', /3 次/);
-    t.mock.timers.tick(3600000);
-    store.resetUnconfirmedManagerEvents();
-    assert.equal(store.claimManagerEvent(id, 'never-replay', '{}'), false);
-    assert.deepEqual(store.managerInfo(f.bot.id).problem, problem);
-    assert.equal(store.db.prepare('SELECT count(*) AS n FROM runs').get()?.n, 1);
-  } finally {
-    store.close();
-    t.mock.timers.reset();
-  }
-});
-
 test('unknown sends and entered attempts without durable end proof never become pending on restart', () => {
   for (const entered of [false, true]) {
     const store = new Store(':memory:');
@@ -539,28 +506,71 @@ test('unknown sends and entered attempts without durable end proof never become 
   }
 });
 
-test('claim rejects an already exhausted legacy pending delivery and records its problem only once', () => {
-  const store = new Store(':memory:');
-  try {
-    const f = fixture(store);
-    store.managerReview(
-      'review',
-      f.bot.id,
-      f.task.id,
-      store.getTask(f.task.id).rowVersion,
-      f.result.resultId!,
-      'human',
-      'Read evidence',
-    );
-    const id = `manager-event:delivery:${f.result.resultId}`;
-    store.db.prepare('UPDATE outbox SET attempts=14 WHERE id=?').run(id);
-    assert.equal(store.claimManagerEvent(id, 'never', '{}'), false);
-    const problem = store.managerInfo(f.bot.id).problem;
-    assert.match(problem?.message ?? '', /3 次/);
-    assert.equal(store.claimManagerEvent(id, 'never-again', '{}'), false);
-    assert.deepEqual(store.managerInfo(f.bot.id).problem, problem);
-    assert.equal(store.managerWakeCount(f.bot.id, 0), 0);
-  } finally {
-    store.close();
-  }
-});
+for (const originalState of ['pending', 'entered', 'unknown', 'done'])
+  test(`the upgrade leaves a historical ${originalState} result readable and does not replay it`, () => {
+    const root = realpathSync(process.cwd());
+    mkdirSync(join(root, '.runtime'), { recursive: true });
+    const dir = mkdtempSync(join(root, '.runtime', 'delivery-cutover-'));
+    const file = join(dir, 'ledger.sqlite');
+    let store = new Store(file);
+    try {
+      const { bot, task, manager, result, run } = fixture(store, { MR: mr }, 'MR');
+      const resultId = result.resultId!;
+      const sessionId = manager.requestedSessionId;
+      const eventId = `manager-event:delivery:${resultId}`;
+      const summary = { taskId: task.id, resultId, text: '历史成果已核对。' };
+      store.managerDeliver('original', bot.id, sessionId, 'tool', summary);
+      if (originalState === 'done')
+        store.managerNotificationDelivered(eventId, sessionId, {
+          turn: 1,
+          seq: 2,
+          endSeq: 3,
+          messageId: 'old-visible',
+        });
+      store.db
+        .prepare(
+          "UPDATE outbox SET state=?,payload=json_remove(payload,'$.nativeDelivery') WHERE id=?",
+        )
+        .run(originalState, eventId);
+      store.db
+        .prepare(
+          "UPDATE events SET data=json_remove(data,'$.nativeDelivery') WHERE kind='manager.delivered'",
+        )
+        .run();
+      store.db
+        .prepare(
+          "UPDATE reports SET data=json_remove(data,'$.nativeDelivery') WHERE runId=? AND kind='ready'",
+        )
+        .run(run.id);
+      store.db.prepare("DELETE FROM metadata WHERE key='native-delivery-cutover'").run();
+      store.close();
+      store = new Store(file);
+      store.resetUnconfirmedManagerEvents();
+      assert.equal(store.usesNativeResultDelivery(resultId), false);
+      assert.equal(store.resultById(resultId)?.summary, 'Facts written');
+      assert.deepEqual(store.reportedDeliveryArtifacts(run.id), {
+        links: { MR: mr },
+        primaryLink: 'MR',
+      });
+      assert.equal(
+        store.managerEvent(eventId)?.state,
+        originalState === 'done' ? 'done' : 'unknown',
+      );
+      assert.equal(store.claimManagerEvent(eventId, 'duplicate', '{}'), false);
+      assert.ok(!store.pendingManagerEvents(bot.id).some((event) => event.id === eventId));
+      assert.throws(() => store.managerDeliver('replay', bot.id, sessionId, 'new-tool', summary), {
+        code: 'historical-result',
+      });
+      assert.equal(
+        store.taskDetail(task.id).deliveredResult?.id,
+        originalState === 'done' ? resultId : undefined,
+      );
+      if (originalState === 'done')
+        assert.deepEqual(store.chatDeliveries(sessionId, 1, 3, 'old-visible'), [
+          { taskId: task.id, resultId, links: { MR: mr }, primaryLink: 'MR' },
+        ]);
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });

@@ -1,4 +1,4 @@
-import { AppError, type DeliveryLinks } from './model.ts';
+import { AppError, type DeliveryArtifacts, type DeliveryLinks } from './model.ts';
 
 export function deliveryArtifactUrl(value: unknown): string | undefined {
   if (
@@ -61,4 +61,13 @@ export function orderedDeliveryLinks(
   const entries = Object.entries(links);
   if (primaryLink === undefined || !Object.hasOwn(links, primaryLink)) return entries;
   return [[primaryLink, links[primaryLink]!], ...entries.filter(([name]) => name !== primaryLink)];
+}
+
+export function primaryDeliveryLink({
+  links,
+  primaryLink,
+}: DeliveryArtifacts): [string, string] | undefined {
+  if (!primaryLink || !Object.hasOwn(links, primaryLink)) return;
+  const href = deliveryArtifactUrl(links[primaryLink]);
+  if (href) return [primaryLink, href];
 }

@@ -324,6 +324,10 @@ export async function apply(
       if (endpoint === 'chat.delivery') {
         const sessionId = requiredText(payload.sessionId, '会话标识', 200);
         const { turn, endSeq } = payload;
+        const messageId =
+          payload.messageId === undefined
+            ? undefined
+            : requiredText(payload.messageId, '消息标识', 200);
         if (
           typeof turn !== 'number' ||
           !Number.isSafeInteger(turn) ||
@@ -332,14 +336,20 @@ export async function apply(
           !Number.isSafeInteger(endSeq) ||
           endSeq < 0 ||
           Object.keys(payload).some(
-            (key) => !['action', 'sessionId', 'turn', 'endSeq'].includes(key),
+            (key) => !['action', 'sessionId', 'turn', 'endSeq', 'messageId'].includes(key),
           )
         ) {
           throw new AppError('invalid-input', '请提供当前 Bot 对话中已结束的轮次。');
         }
         if (!store.botForSession(sessionId)) return { ok: true, value: { deliveries: [] } };
-        await managers.waitForChatDelivery(sessionId);
-        return { ok: true, value: { deliveries: store.chatDeliveries(sessionId, turn, endSeq) } };
+        await managers.waitForChatDelivery(
+          sessionId,
+          messageId ? { turn, endSeq, messageId } : undefined,
+        );
+        return {
+          ok: true,
+          value: { deliveries: store.chatDeliveries(sessionId, turn, endSeq, messageId) },
+        };
       }
       if (endpoint === 'backup.create')
         return {

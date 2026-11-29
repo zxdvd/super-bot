@@ -18,6 +18,35 @@ function loopback(url: URL): boolean {
   );
 }
 
+function groupArtifactUrl(candidate: string): string | undefined {
+  const href = deliveryArtifactUrl(candidate);
+  if (!href) return;
+  const url = new URL(href);
+  if (!loopback(url) && url.pathname !== RESULT_FILE_PATH && !parseWorkLink(url.hash))
+    return url.href;
+}
+
+/** Outcome and shortcuts are read from the registered, locally confirmed Result. */
+export function feishuRegisteredDeliveryText(
+  delivery: Delivered & { text: string },
+  webOrigin: string,
+  fits: (text: string) => boolean,
+): string {
+  const { taskId, resultId, text, links, primaryLink } = delivery;
+  const origin = deliveryArtifactUrl(webOrigin) ? new URL(webOrigin) : undefined;
+  const label = origin && loopback(origin) ? '在运行 Bot 的电脑上查看完整交付' : '查看完整交付';
+  const full = origin
+    ? `${label}：${new URL(workUrl({ kind: 'result', taskId, resultId }), origin).href}`
+    : '完整成果请在原 Bot 对话中查看。';
+  for (const [name, candidate] of orderedDeliveryLinks(links, primaryLink)) {
+    const url = groupArtifactUrl(candidate);
+    if (!url) continue;
+    const formatted = `${text}\n\n${name.replace(/\s+/g, ' ').trim()}：${url}\n${full}`;
+    if (fits(formatted)) return formatted;
+  }
+  return `${text}\n\n${full}`;
+}
+
 /** The forwarded text is backed by this exact native reply's durable delivery receipt. */
 export function feishuDeliveryText(
   text: string,

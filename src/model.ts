@@ -200,6 +200,11 @@ export interface ManagerEvent {
   state: string;
   createdAt: number;
 }
+export interface NotificationReceiptStart {
+  sessionId: string;
+  managerId: string;
+  seq: number;
+}
 export type ChatDeliveryStatus = {
   state: 'awaiting-review' | 'pending' | 'uncertain' | 'delivered' | 'handled';
   reason?: string;
@@ -328,6 +333,12 @@ export interface Evidence {
 }
 export type DeliveryLinks = Record<string, string>;
 export type DeliveryArtifacts = { links: DeliveryLinks; primaryLink?: string };
+export type ChatDelivery = DeliveryArtifacts & {
+  taskId: string;
+  resultId: string;
+  nativeDelivery?: true;
+  deliveryText?: string;
+};
 export interface WorkReport {
   kind: 'progress' | 'stage' | 'waiting' | 'ready' | 'blocked' | 'failed';
   summary: string;

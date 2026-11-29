@@ -5,7 +5,10 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
-import type { Context } from '@deepseek-ai/cordis';
+import { Context } from '@deepseek-ai/cordis';
+import { Session, SessionId, type SessionEvent } from '@deepseek-ai/dsh-session';
+import type { SessionHandle } from '@deepseek-ai/dsh-session-persistence';
+import * as jsonl from '@deepseek-ai/dsh-session-persistence-jsonl';
 import { Store } from '../../src/store.ts';
 import { Managers } from '../../src/manager.ts';
 import type { DshExecution } from '../../src/dsh.ts';
@@ -26,6 +29,12 @@ function fixture(t: TestContext, options = { managerWakesPerHour: 20 }) {
     cancels = 0,
     finish = () => {};
   let idle = Promise.resolve();
+  let eventOffset = 0;
+  let storage: Context['sessionPersistence'] | undefined;
+  let writer: SessionHandle | undefined;
+  let persisted = 0;
+  let rejectFlush = false;
+  const readStarts: number[] = [];
   const messages: any[] = [],
     events: any[] = [],
     durable: any[] = [],
@@ -93,19 +102,42 @@ function fixture(t: TestContext, options = { managerWakesPerHour: 20 }) {
     },
     sessions: {
       flush: async () => {
+        if (rejectFlush) return false;
+        if (writer) {
+          await writer.append(events.slice(persisted));
+          await writer.flush();
+          persisted = events.length;
+          return true;
+        }
         durable.splice(0, durable.length, ...structuredClone(events));
         return true;
       },
     },
     sessionPersistence: {
-      stat: async () => ({ eventCount: oversized ? 100001 : durable.length, sizeBytes: 100 }),
+      stat: async (id: string) =>
+        storage
+          ? storage.stat(SessionId(id))
+          : { eventCount: oversized ? 100001 : durable.length, sizeBytes: 100 },
       open: async (id: string, mode: string) => {
         reads++;
         assert.equal(mode, 'read');
         if (unreadable) throw Error('Synthetic read failure');
+        if (storage) {
+          const handle = await storage.open(SessionId(id), 'read');
+          return {
+            header: handle.header,
+            read: (start = 0, size?: number, options?: { signal?: AbortSignal }) => {
+              readStarts.push(start);
+              return handle.read(start, size, options);
+            },
+            close: () => handle.close(),
+          };
+        }
         return {
           header: { id },
-          read: async () => ({ events: structuredClone(durable) }),
+          read: async (start = 0, size = durable.length) => ({
+            events: structuredClone(durable.slice(start, start + size)),
+          }),
           close: async () => {},
         };
       },
@@ -170,7 +202,12 @@ function fixture(t: TestContext, options = { managerWakesPerHour: 20 }) {
     const b = store.beginManager('manager', bot.id, dir);
     store.confirmManager(b.id, b.requestedSessionId);
     agent.id = b.requestedSessionId;
-    agent.session = { id: agent.id };
+    agent.session = {
+      id: agent.id,
+      get seq() {
+        return eventOffset + events.length;
+      },
+    };
     return b;
   };
   const pendingDirection = () => {
@@ -209,7 +246,7 @@ function fixture(t: TestContext, options = { managerWakesPerHour: 20 }) {
     store.db.prepare('SELECT * FROM outbox WHERE id=?').get(id)!;
   const event = async (type: string, data: any, surfaceOp?: string) => {
     const value = {
-      seq: events.length,
+      seq: eventOffset + events.length,
       type,
       data,
       time: Date.now(),
@@ -218,24 +255,36 @@ function fixture(t: TestContext, options = { managerWakesPerHour: 20 }) {
     events.push(value);
     await hooks.get('session/event')?.(agent.session, value);
   };
-  const end = async (withReply = true, retire = true) => {
-    await event('turn/start', { turn: 1 });
+  const end = async (withReply = true, retire = true, turn = 1, padding = 0) => {
+    await event('turn/start', { turn });
     await event('user/message', messages.at(-1), 'append');
-    if (withReply)
+    for (let i = 0; i < padding; i++) await event('working-directory/change', { cwd: dir });
+    if (withReply) {
+      await event('step/start', { turn, step: 1 });
       await event(
         'assistant/message',
         {
-          turn: 1,
+          turn,
+          step: 1,
           message: {
-            id: 'reply',
-            source: { kind: 'model' },
+            id: `reply-${turn}`,
+            role: 'assistant',
+            source: { kind: 'model', provider: 'synthetic', model: 'synthetic' },
             content: [{ type: 'text', text: 'Synthetic notification handled' }],
           },
-          stream: [{ type: 'chunk', chunk: { type: 'finish', reason: { kind: 'stop' } } }],
+          stream: [
+            {
+              type: 'chunk',
+              time: Date.now(),
+              chunk: { type: 'finish', reason: { kind: 'stop' } },
+            },
+          ],
         },
         'append',
       );
-    await event('turn/end', { turn: 1, reason: { kind: 'completed' } });
+      await event('step/end', { turn, step: 1 });
+    }
+    await event('turn/end', { turn, reason: { kind: 'completed' } });
     if (retire) {
       agent.status = 'idle';
       finish();
@@ -260,6 +309,19 @@ function fixture(t: TestContext, options = { managerWakesPerHour: 20 }) {
     messages,
     events,
     durable,
+    useNativeStorage: (
+      backend: Context['sessionPersistence'],
+      initialSeq: number,
+      write?: SessionHandle,
+    ) => {
+      storage = backend;
+      writer = write;
+      eventOffset = initialSeq;
+    },
+    readStarts,
+    rejectFlush: () => {
+      rejectFlush = true;
+    },
     enqueue,
     ready,
     pendingDirection,
@@ -844,6 +906,84 @@ test('oversized durable logs consume only the bounded metadata checks and never 
     assert.equal(f.messages.length, 0);
   } finally {
     await f.close();
+  }
+});
+
+test('native receipts use a long original session through live flush, crash recovery and a failed flush', async (t) => {
+  const f = fixture(t);
+  const root = mkdtempSync(join(tmpdir(), 'sb-notification-native-'));
+  const install = async () => {
+    const ctx = new Context();
+    const resource = ctx.plugin(jsonl, { root, compression: 'none', listConcurrency: 1 });
+    await resource.await();
+    return { ctx, resource };
+  };
+  let native = await install();
+  try {
+    const manager = f.ready(),
+      id = SessionId(manager.requestedSessionId),
+      historicalCount = 100_001;
+    const session = Session.create(id);
+    const writer = await native.ctx.sessionPersistence.create({ ...session.header, cwd: root });
+    const historyCwd = join(root, 'history'.repeat(56));
+    for (let start = 0; start < historicalCount; start += 4096) {
+      const batch = Array.from({ length: Math.min(4096, historicalCount - start) }, (_, i) => ({
+        type: 'working-directory/change',
+        seq: start + i,
+        time: Date.now(),
+        data: { cwd: historyCwd },
+      })) as SessionEvent[];
+      await writer.append(batch);
+    }
+    await writer.flush();
+    assert.ok((await native.ctx.sessionPersistence.stat(id))!.sizeBytes! > 32 * 1024 * 1024);
+    f.useNativeStorage(native.ctx.sessionPersistence, historicalCount, writer);
+
+    const liveId = f.enqueue('long-live');
+    await f.pulse();
+    await f.end(true, true, 1, 5000);
+    assert.equal(f.row(liveId).state, 'done');
+    assert.equal(f.counts().reads, 0);
+
+    const crashedId = f.enqueue('long-crash-after-flush');
+    const crashedStart = f.agent.session.seq;
+    await f.pulse();
+    f.store.db.exec(`CREATE TRIGGER fail_native_receipt BEFORE INSERT ON events
+      WHEN NEW.kind='manager.delivered' BEGIN SELECT RAISE(ABORT, 'Synthetic receipt fault'); END`);
+    await f.end(true, false, 2, 5000);
+    assert.equal(f.row(crashedId).state, 'entered');
+    f.store.db.exec('DROP TRIGGER fail_native_receipt');
+    await writer.close();
+    await native.resource.dispose();
+    native = await install();
+    f.useNativeStorage(native.ctx.sessionPersistence, historicalCount);
+    await f.reload();
+    await f.reconcile();
+    assert.equal(f.row(crashedId).state, 'done', f.store.managerInfo(f.bot.id).problem?.message);
+    assert.equal(f.counts().reads, 1);
+    assert.deepEqual(f.readStarts, [crashedStart, crashedStart + 4096]);
+    assert.equal(f.messages.length, 2);
+    await f.reload();
+    await f.pulse(120000);
+    assert.equal(f.counts().reads, 1);
+    assert.equal(f.messages.length, 2);
+
+    const unflushedId = f.enqueue('long-crash-before-flush');
+    const unflushedStart = f.agent.session.seq;
+    await f.pulse();
+    f.rejectFlush();
+    await f.end(true, false, 3);
+    assert.equal(f.row(unflushedId).state, 'entered');
+    await f.reload();
+    await f.reconcile();
+    assert.equal(f.row(unflushedId).state, 'unknown');
+    assert.equal(f.readStarts.at(-1), unflushedStart);
+    assert.equal(f.messages.length, 3);
+    assert.equal(f.row(unflushedId).attempts, 1);
+  } finally {
+    await f.close();
+    await native.resource.dispose();
+    rmSync(root, { recursive: true, force: true });
   }
 });
 

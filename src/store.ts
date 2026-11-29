@@ -31,12 +31,13 @@ import type { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   deliveryUncertainReason,
+  freezeHistoricalDeliveries,
   readChatDeliveryIds,
   readChatDeliveryStatus,
   readDeliveryReceipt,
   readManagerProblem,
   readReportedDeliveryArtifacts,
-  DELIVERY_RETRIES_EXHAUSTED,
+  NATIVE_DELIVERY_RETRY_EXHAUSTED,
   type ManagerProblem,
 } from './store/delivery.ts';
 import { openLedger } from './store/schema.ts';
@@ -49,6 +50,7 @@ import {
   requiresHumanAcceptance,
   taskStatus,
   type ChatSource,
+  type NotificationReceiptStart,
   type Bot,
   type Task,
   type NewBot,
@@ -78,6 +80,7 @@ import {
 import {
   RESULT_FRESH_MS,
   type ChatDeliveryStatus,
+  type ChatDelivery,
   type DeliveredResult,
   type DeliveryArtifacts,
   type DeliveryLinks,
@@ -114,9 +117,9 @@ import type { BotMemory } from './bot-memory.ts';
 import type { MirrorRecords, ResultRecord, ReviewRecord } from './mirror.ts';
 
 const BLOCKING_ATTENTIONS = "state='open' AND kind IN ('input','approval','recovery')";
-const DELIVERY_ATTEMPT_LIMIT = 3;
+const NATIVE_DELIVERY_RETRY_LIMIT = 1;
 const DELIVERY_RETRY_DELAY_MS = 30000;
-const RESULT_DELIVERY_REASON = '成果仍待在原对话交付。请在最终可见回复中附上当前版本的成果链接。';
+const RESULT_DELIVERY_REASON = '成果仍待在原对话交付。';
 const BOT_CAPACITY_KEY = 'bot-capacity:';
 const GITLAB_READBACK_STATES: readonly ReleaseReceipt['state'][] = [
   'claim-pending',
@@ -199,11 +202,20 @@ function workerReportPayload(
 
 export class Store {
   readonly db: DatabaseSync;
+  private captureFeishuDelivery?: (botId: string, resultId: string) => void;
+
   constructor(
     path: string,
     readonly memory?: BotMemory,
   ) {
     this.db = openLedger(path);
+    freezeHistoricalDeliveries(this.db);
+  }
+  registerFeishuDeliveryCapture(capture: (botId: string, resultId: string) => void): () => void {
+    this.captureFeishuDelivery = capture;
+    return () => {
+      if (this.captureFeishuDelivery === capture) this.captureFeishuDelivery = undefined;
+    };
   }
   get(key: string): string | null {
     const row = this.db.prepare('SELECT value FROM metadata WHERE key=?').get(key) as
@@ -638,6 +650,7 @@ export class Store {
   ): void {
     if (this.isBotDeleted(botId)) return;
     this.getBot(botId); // Readiness is a delivery gate, never permission to lose a durable notification.
+    if (delivery && !this.usesNativeResultDelivery(delivery.resultId)) return;
     this.db
       .prepare('INSERT OR IGNORE INTO outbox(id,kind,taskId,payload,createdAt) VALUES (?,?,?,?,?)')
       .run(
@@ -653,7 +666,7 @@ export class Store {
             /^(budget-stopped:|recovery:|approval:|settled:|delivery:|task-closed:|close-blocked:)/.test(
               key,
             ),
-          ...(delivery ? { deliveryOnly: true, exactResultLink: true, ...delivery } : {}),
+          ...(delivery ? { deliveryOnly: true, nativeDelivery: true, ...delivery } : {}),
         }),
         Date.now(),
       );
@@ -662,6 +675,7 @@ export class Store {
     return this.db
       .prepare(`SELECT id,taskId,payload,state,createdAt FROM outbox
       WHERE kind='manager.notify' AND state='pending' AND json_extract(payload,'$.botId')=?
+        AND (coalesce(json_extract(payload,'$.deliveryOnly'),0)=0 OR json_extract(payload,'$.nativeDelivery')=1)
         AND (taskId IS NULL OR EXISTS (SELECT 1 FROM tasks WHERE tasks.id=outbox.taskId AND tasks.botId=?
           AND (tasks.controlMode='auto' OR json_extract(outbox.payload,'$.notifyWhilePaused')=1)))
         AND coalesce(json_extract(payload,'$.nextAttemptAt'),0)<=?
@@ -879,7 +893,12 @@ export class Store {
       },
     );
   }
-  claimManagerEvent(id: string, messageId: string, messageJson: string): boolean {
+  claimManagerEvent(
+    id: string,
+    messageId: string,
+    messageJson: string,
+    receiptStart?: NotificationReceiptStart,
+  ): boolean {
     return writeTransaction(this.db, () => {
       const row = this.db
         .prepare(
@@ -888,9 +907,12 @@ export class Store {
         .get(id);
       if (!row) return false;
       const payload = JSON.parse(String(row.payload));
-      if (payload.deliveryOnly && Number(row.attempts) >= DELIVERY_ATTEMPT_LIMIT) {
-        this.stopManagerDeliveryRetries(id, payload.botId);
-        return false;
+      if (payload.deliveryOnly) {
+        if (!payload.nativeDelivery) return false;
+        if (Number(row.attempts) >= NATIVE_DELIVERY_RETRY_LIMIT) {
+          this.stopManagerDeliveryRetries(id, payload.botId);
+          return false;
+        }
       }
       if (
         (Number(row.attempts) > 0 || payload.messageId != null) &&
@@ -908,9 +930,10 @@ export class Store {
       const claimed =
         this.db
           .prepare(
-            "UPDATE outbox SET state='sending',attempts=attempts+1,payload=json_set(payload,'$.messageId',?,'$.messageJson',?,'$.deliveredAt',?,'$.reconcileAttempts',0,'$.nextReconcileAt',0,'$.preflightFailures',0) WHERE id=? AND state='pending'",
+            "UPDATE outbox SET state='sending',attempts=attempts+1,payload=json_set(payload,'$.messageId',?,'$.messageJson',?,'$.deliveredAt',?,'$.reconcileAttempts',0,'$.nextReconcileAt',0,'$.preflightFailures',0,'$.notificationReceiptStart',json(?)) WHERE id=? AND state='pending'",
           )
-          .run(messageId, messageJson, Date.now(), id).changes === 1;
+          .run(messageId, messageJson, Date.now(), JSON.stringify(receiptStart ?? null), id)
+          .changes === 1;
       if (claimed) {
         const row = this.db.prepare('SELECT taskId,payload FROM outbox WHERE id=?').get(id)!;
         const botId = JSON.parse(String(row.payload)).botId as string;
@@ -920,12 +943,15 @@ export class Store {
       return claimed;
     });
   }
-  managerEventEntered(id: string, messageId: string, durable = false): void {
+  managerEventEntered(id: string, messageId: string, durable = false, receiptTurn?: number): void {
     this.db
       .prepare(
-        "UPDATE outbox SET state='entered' WHERE id=? AND (state='sending' OR (?=1 AND state='unknown')) AND json_extract(payload,'$.messageId')=?",
+        `UPDATE outbox SET state='entered',payload=CASE WHEN ? IS NOT NULL AND json_extract(payload,'$.nativeDelivery')=1
+          THEN json_set(payload,'$.notificationReceiptTurn',?) ELSE payload END
+          WHERE id=? AND (state='sending' OR (?=1 AND state='unknown')) AND json_extract(payload,'$.messageId')=?
+            AND coalesce(json_extract(payload,'$.historicalDelivery'),0)=0`,
       )
-      .run(id, Number(durable), messageId);
+      .run(receiptTurn ?? null, receiptTurn ?? null, id, Number(durable), messageId);
   }
   managerEvent(id: string): ManagerEvent | undefined {
     return this.db
@@ -960,40 +986,36 @@ export class Store {
         "UPDATE outbox SET state='unknown',payload=json_set(payload,'$.deliveryRetryExhausted',json('true')) WHERE id=? AND coalesce(json_extract(payload,'$.deliveryRetryExhausted'),0)=0",
       )
       .run(id).changes;
-    if (changed) this.managerProblem(botId, DELIVERY_RETRIES_EXHAUSTED, id);
+    if (changed) this.managerProblem(botId, NATIVE_DELIVERY_RETRY_EXHAUSTED, id);
   }
-  managerDeliveryAttemptEnded(
+  managerNativeDeliveryAttemptEnded(
     id: string,
-    messageId: string,
-    proof: { sessionId: string; turn: number; endSeq: number },
+    proof: { sessionId: string; turn: number; endSeq: number; callId?: string; messageId?: string },
   ): void {
     writeTransaction(this.db, () => {
       const row = this.db
-        .prepare(
-          "SELECT payload,attempts FROM outbox WHERE id=? AND kind='manager.notify' AND state='entered' AND json_extract(payload,'$.deliveryOnly')=1 AND json_extract(payload,'$.messageId')=?",
-        )
-        .get(id, messageId);
-      if (row) {
-        const payload = JSON.parse(String(row.payload));
-        if (this.activeManager(payload.botId)?.sessionId !== proof.sessionId)
-          throw new AppError('manager-stale', '补交付会话已经改变。');
-        // Persist the exact ended input and deadline. Duplicate end callbacks/reloads cannot extend or reset them.
+        .prepare(`SELECT state,payload,attempts FROM outbox
+          WHERE id=? AND kind='manager.notify' AND state IN ('pending','entered')
+          AND json_extract(payload,'$.nativeDelivery')=1`)
+        .get(id);
+      if (!row) return;
+      const payload = JSON.parse(String(row.payload));
+      if (this.activeManager(payload.botId)?.sessionId !== proof.sessionId)
+        throw new AppError('manager-stale', '补交付会话已经改变。');
+      if (row.state === 'entered' && proof.messageId && payload.messageId === proof.messageId) {
+        this.stopManagerDeliveryRetries(id, payload.botId);
+      } else if (
+        row.state === 'pending' &&
+        Number(row.attempts) === 0 &&
+        !payload.deliveryAttemptEnd &&
+        proof.callId &&
+        payload.deliverSessionId === proof.sessionId &&
+        payload.deliverCallId === proof.callId
+      ) {
         this.db
-          .prepare(
-            "UPDATE outbox SET payload=json_set(payload,'$.deliveryAttemptEnd',json(?)) WHERE id=?",
-          )
-          .run(JSON.stringify({ messageId, ...proof }), id);
-        if (Number(row.attempts) >= DELIVERY_ATTEMPT_LIMIT)
-          this.stopManagerDeliveryRetries(id, payload.botId);
-        else
-          this.db
-            .prepare(
-              "UPDATE outbox SET state='pending',payload=json_set(payload,'$.nextAttemptAt',?) WHERE id=?",
-            )
-            .run(
-              Date.now() + DELIVERY_RETRY_DELAY_MS * 2 ** Math.max(0, Number(row.attempts) - 1),
-              id,
-            );
+          .prepare(`UPDATE outbox SET payload=json_set(payload,'$.deliveryAttemptEnd',json(?),
+            '$.nextAttemptAt',?) WHERE id=?`)
+          .run(JSON.stringify(proof), Date.now() + DELIVERY_RETRY_DELAY_MS, id);
       }
     });
   }
@@ -1018,7 +1040,7 @@ export class Store {
     // A historical tool response can be recovered as content; only the native log can prove delivery.
     this.db
       .prepare(`UPDATE outbox SET state='unknown',
-        payload=json_remove(json_set(payload,'$.legacyDelivery',json_extract(payload,'$.chatDelivery')),'$.chatDelivery')
+        payload=json_remove(json_set(payload,'$.legacyDelivery',json_extract(payload,'$.chatDelivery'),'$.historicalDelivery',json('true')),'$.chatDelivery')
         WHERE kind='manager.notify' AND state='done' AND json_extract(payload,'$.deliveryOnly')=1
           AND json_extract(payload,'$.chatDelivery.explicit')=1
           AND NOT EXISTS (SELECT 1 FROM bots WHERE id=json_extract(outbox.payload,'$.botId') AND deletedAt IS NOT NULL)`)
@@ -1084,6 +1106,45 @@ export class Store {
       )
       .all(botId, limit) as unknown as ManagerEvent[];
   }
+  managerDeliveryReceiptsForTurn(
+    manager: { botId: string; sessionId: string | null },
+    startSeq: number,
+  ): ManagerEvent[] {
+    return this.db
+      .prepare(`SELECT id,taskId,payload,state,createdAt FROM outbox
+        WHERE kind='manager.notify' AND state IN ('pending','sending','entered','unknown')
+          AND json_extract(payload,'$.nativeDelivery')=1 AND json_extract(payload,'$.botId')=?
+          AND json_extract(payload,'$.deliverSessionId')=?
+          AND json_extract(payload,'$.receiptStartSeq')=? ORDER BY createdAt,id`)
+      .all(manager.botId, manager.sessionId, startSeq) as unknown as ManagerEvent[];
+  }
+  pendingNativeDeliveryReceipts(
+    manager: { id: string; botId: string; sessionId: string | null },
+    turn: number,
+    endSeq: number,
+  ): ManagerEvent[] {
+    return this.db
+      .prepare(`SELECT id,taskId,payload,state,createdAt FROM outbox
+        WHERE kind='manager.notify' AND state IN ('pending','sending','entered','unknown')
+          AND json_extract(payload,'$.nativeDelivery')=1 AND json_extract(payload,'$.botId')=?
+          AND ((json_extract(payload,'$.deliverSessionId')=? AND json_extract(payload,'$.receiptTurn')=?
+                AND json_extract(payload,'$.receiptStartSeq')<?)
+            OR (json_extract(payload,'$.notificationReceiptStart.sessionId')=?
+                AND json_extract(payload,'$.notificationReceiptStart.managerId')=?
+                AND json_extract(payload,'$.notificationReceiptTurn')=?
+                AND json_extract(payload,'$.notificationReceiptStart.seq')<?))
+        ORDER BY createdAt,id`)
+      .all(
+        manager.botId,
+        manager.sessionId,
+        turn,
+        endSeq,
+        manager.sessionId,
+        manager.id,
+        turn,
+        endSeq,
+      ) as unknown as ManagerEvent[];
+  }
   supersedeManagerDelivery(id: string): void {
     this.db
       .prepare(
@@ -1114,14 +1175,16 @@ export class Store {
       throw new AppError('manager-stale', '交付会话已经改变。');
     if (payload.deliveryOnly) {
       const task = this.getTask(String(row.taskId)),
-        result = this.taskDetail(task.id).result;
+        { result, binding } = this.taskDetail(task.id);
       if (
         task.botId !== payload.botId ||
         task.taskRevision !== payload.taskRevision ||
         !result ||
         result.id !== payload.resultId ||
         result.taskRevision !== task.taskRevision ||
-        !['review', 'completed'].includes(task.lifecycle)
+        !['review', 'completed'].includes(task.lifecycle) ||
+        (payload.nativeDelivery &&
+          (!payload.deliveryText || binding?.id !== payload.deliverBindingId))
       )
         throw new AppError('result-stale', '交付成果已经改变。');
     } else if (row.state !== 'entered' && row.state !== 'unknown') return;
@@ -1142,6 +1205,7 @@ export class Store {
           sessionId,
           ...proof,
           ...(payload.resultId ? { resultId: payload.resultId } : {}),
+          ...(payload.nativeDelivery ? { nativeDelivery: true } : {}),
         });
         return {};
       },
@@ -1155,6 +1219,8 @@ export class Store {
     callId: string,
     delivery: T,
     initial?: { links?: unknown; primaryLink?: unknown },
+    receiptStartSeq?: number,
+    receiptTurn?: number,
   ): T {
     if (this.activeManager(botId)?.sessionId !== sessionId)
       throw new AppError('manager-stale', '交付会话已经改变。');
@@ -1188,6 +1254,8 @@ export class Store {
       ...(links ? { links } : {}),
       ...(primaryLink !== undefined ? { primaryLink } : {}),
     };
+    if (!this.usesNativeResultDelivery(result.id))
+      throw new AppError('historical-result', '这份历史成果可以从原聊天或工作面板查看。');
     return this.command(
       requestId,
       'manager.deliver',
@@ -1199,36 +1267,43 @@ export class Store {
           deliverSessionId: sessionId,
           deliverCallId: callId,
         });
-        if (initial) {
-          const eventId = `manager-event:delivery:${result.id}`;
-          const saved = this.db
-            .prepare(`UPDATE outbox SET payload=json_patch(payload,json(?))
-          WHERE id=? AND state NOT IN ('done','handled','superseded') AND json_extract(payload,'$.deliveryText') IS NULL`)
-            .run(JSON.stringify({ deliveryText: delivery.text, ...artifacts }), eventId).changes;
-          if (saved && primaryLink === null) {
-            this.db
-              .prepare(
-                "UPDATE outbox SET payload=json_set(payload,'$.primaryLink',NULL) WHERE id=?",
-              )
-              .run(eventId);
-          }
-          if (!saved && (links !== undefined || primaryLink !== undefined)) {
-            const previous = this.db
-              .prepare(
-                "SELECT state,json_extract(payload,'$.links') AS links,json_extract(payload,'$.primaryLink') AS primaryLink FROM outbox WHERE id=?",
-              )
-              .get(eventId);
-            if (
-              previous?.state !== 'done' &&
-              (previous?.links ?? undefined) === JSON.stringify(links) &&
-              previous?.primaryLink === (primaryLink ?? null)
+        const eventId = `manager-event:delivery:${result.id}`;
+        const anchor = {
+          deliverSessionId: sessionId,
+          deliverCallId: callId,
+          deliverBindingId: this.activeBinding(task.id)?.id,
+          ...(receiptStartSeq !== undefined ? { receiptStartSeq } : {}),
+          ...(receiptTurn !== undefined ? { receiptTurn } : {}),
+        };
+        const saved = this.db
+          .prepare(`UPDATE outbox SET payload=json_patch(payload,json(?))
+        WHERE id=? AND state IN ('pending','sending','entered') AND json_extract(payload,'$.deliveryText') IS NULL`)
+          .run(
+            JSON.stringify({ deliveryText: delivery.text, ...artifacts, ...anchor }),
+            eventId,
+          ).changes;
+        if (saved) this.captureFeishuDelivery?.(botId, result.id);
+        if (saved && primaryLink === null) {
+          this.db
+            .prepare("UPDATE outbox SET payload=json_set(payload,'$.primaryLink',NULL) WHERE id=?")
+            .run(eventId);
+        }
+        if (!saved && (links !== undefined || primaryLink !== undefined)) {
+          const previous = this.db
+            .prepare(
+              "SELECT state,json_extract(payload,'$.links') AS links,json_extract(payload,'$.primaryLink') AS primaryLink FROM outbox WHERE id=?",
             )
-              return delivery;
-            throw new AppError(
-              'result-stale',
-              '此版本的初始交付物已登记；交付确认后请用链接更新操作。',
-            );
-          }
+            .get(eventId);
+          if (
+            previous?.state !== 'done' &&
+            (previous?.links ?? undefined) === JSON.stringify(links) &&
+            previous?.primaryLink === (primaryLink ?? null)
+          )
+            return delivery;
+          throw new AppError(
+            'result-stale',
+            '此版本的初始交付物已登记；交付确认后请用链接更新操作。',
+          );
         }
         return delivery;
       },
@@ -1701,6 +1776,12 @@ export class Store {
   reportedDeliveryArtifacts(runId: string): DeliveryArtifacts {
     return readReportedDeliveryArtifacts(this.db, runId);
   }
+  usesNativeResultDelivery(resultId: string): boolean {
+    return !!this.db
+      .prepare(`SELECT 1 FROM results r JOIN reports p ON p.runId=r.runId AND p.kind='ready'
+        WHERE r.id=? AND json_extract(p.data,'$.nativeDelivery')=1`)
+      .get(resultId);
+  }
   deliveredResult(task: Task, exact?: Result): DeliveredResult | null {
     const receipt = readDeliveryReceipt(this.db, task, exact?.id);
     if (!receipt) return null;
@@ -1721,11 +1802,11 @@ export class Store {
     turn: number,
     endSeq: number,
     messageId?: string,
-  ): ({ taskId: string; resultId: string } & DeliveryArtifacts)[] {
+  ): ChatDelivery[] {
     const bot = this.botForSession(sessionId);
     if (!bot) return [];
     const ids = readChatDeliveryIds(this.db, bot.id, sessionId, turn, endSeq, messageId);
-    return ids.flatMap(({ taskId, resultId }) => {
+    return ids.flatMap(({ taskId, resultId, nativeDelivery }) => {
       const result = this.resultById(resultId);
       const delivery =
         result?.taskId === taskId ? this.deliveredResult(this.getTask(taskId), result) : null;
@@ -1736,6 +1817,7 @@ export class Store {
               resultId,
               links: delivery.links,
               ...(delivery.primaryLink ? { primaryLink: delivery.primaryLink } : {}),
+              ...(nativeDelivery ? { nativeDelivery, deliveryText: delivery.deliveryText } : {}),
             },
           ]
         : [];
@@ -3393,7 +3475,13 @@ export class Store {
         throw new AppError('report-ended', '本次执行已经提交最终报告。');
       this.db
         .prepare('INSERT INTO reports VALUES (?,?,?,?,?)')
-        .run(`${runId}:${callId}`, runId, report.kind, JSON.stringify(payload), Date.now());
+        .run(
+          `${runId}:${callId}`,
+          runId,
+          report.kind,
+          JSON.stringify(report.kind === 'ready' ? { ...payload, nativeDelivery: true } : payload),
+          Date.now(),
+        );
       this.event('work.report', task.id, { runId, kind: report.kind, summary });
       if (report.kind !== 'ready') return { accepted: true as const };
       const resultId = randomUUID();

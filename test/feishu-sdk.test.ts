@@ -348,7 +348,7 @@ test('official REST SDK creates a private owner group and sends chat text withou
     chatId: 'oc_created',
     name: '私有群',
   });
-  await f.transport.sendText('oc_created', '交付\n明细', 'stable-message');
+  assert.equal(await f.transport.sendText('oc_created', '交付\n明细', 'stable-message'), 'om_sent');
   const create = f.calls.find((call) => call.url?.endsWith('/im/v1/chats'))!;
   assert.equal(create.method, 'post');
   assert.deepEqual(create.params, { user_id_type: 'open_id', uuid: 'stable-group' });
@@ -779,6 +779,8 @@ test('network and connection failures expose only fixed messages and HTTP work h
       return { code: 230001, msg: `${config.appSecret} ${token}`, data: {} };
     if (result === 'throttled')
       return { code: 230020, msg: `${config.appSecret} ${token}`, data: {} };
+    if (result === 'in-progress')
+      return { code: 230049, msg: `${config.appSecret} ${token}`, data: {} };
     if (result === 'network') throw new Error(`${config.appSecret} ${token}`);
     await new Promise<void>((resolve) =>
       request.signal!.addEventListener!('abort', () => resolve()),
@@ -797,6 +799,8 @@ test('network and connection failures expose only fixed messages and HTTP work h
   };
   await assert.rejects(send(), secure('feishu-send-failed'));
   result = 'throttled';
+  await assert.rejects(send(), secure('feishu-send-retryable'));
+  result = 'in-progress';
   await assert.rejects(send(), secure('feishu-send-retryable'));
   result = 'network';
   await assert.rejects(send(), secure('feishu-send-retryable'));

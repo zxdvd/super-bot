@@ -1,11 +1,29 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { ChatDeliveryStatus, DeliveryArtifacts, Result, Task, WorkReport } from '../model.ts';
+import { writeTransaction } from './transactions.ts';
 
 export const DELIVERY_RETRIES_EXHAUSTED =
   '成果补交付已达到 3 次上限，已停止自动唤醒。请在 Bot 对话或工作面板核对成果；未重新执行 Worker。';
+export const NATIVE_DELIVERY_RETRY_EXHAUSTED =
+  '成果补交付未生成可确认的回复。请在原 Bot 对话或工作面板查看成果。';
+
+/** Keep pre-upgrade results and their possible receipts available for readback. */
+export function freezeHistoricalDeliveries(db: DatabaseSync): void {
+  const key = 'native-delivery-cutover';
+  if (db.prepare('SELECT 1 FROM metadata WHERE key=?').get(key)) return;
+  writeTransaction(db, () => {
+    db.prepare(`UPDATE outbox
+      SET state='unknown',payload=json_set(payload,'$.historicalDelivery',json('true'))
+      WHERE kind='manager.notify' AND json_extract(payload,'$.deliveryOnly')=1
+      AND coalesce(json_extract(payload,'$.nativeDelivery'),0)=0
+      AND state IN ('pending','sending','entered','blocked','unknown')`).run();
+    db.prepare('INSERT OR IGNORE INTO metadata VALUES (?,?)').run(key, '1');
+  });
+}
 
 type DeliveryNotice = {
   chatDelivery?: { messageId?: string };
+  nativeDelivery?: true;
   deferReason?: string;
   deliveryUncertainReason?: string;
   deliveryRetryExhausted?: boolean;
@@ -34,7 +52,11 @@ export function deliveryUncertainReason(payload: DeliveryNotice, diagnostic?: st
   return (
     payload.deliveryUncertainReason ??
     diagnostic ??
-    (payload.deliveryRetryExhausted ? DELIVERY_RETRIES_EXHAUSTED : undefined) ??
+    (payload.deliveryRetryExhausted
+      ? payload.nativeDelivery
+        ? NATIVE_DELIVERY_RETRY_EXHAUSTED
+        : DELIVERY_RETRIES_EXHAUSTED
+      : undefined) ??
     (payload.legacyDelivery?.explicit
       ? '历史交付工具有回包，尚缺原聊天中的可核对回复。'
       : undefined) ??
@@ -89,16 +111,21 @@ export function readChatDeliveryIds(
   turn: number,
   endSeq: number,
   messageId?: string,
-): { taskId: string; resultId: string }[] {
+): { taskId: string; resultId: string; nativeDelivery?: true }[] {
   const rows = db
-    .prepare(`SELECT e.taskId,json_extract(e.data,'$.resultId') AS resultId
+    .prepare(`SELECT e.taskId,json_extract(e.data,'$.resultId') AS resultId,
+      json_extract(e.data,'$.nativeDelivery') AS nativeDelivery
     FROM events e JOIN tasks t ON t.id=e.taskId
     WHERE e.kind='manager.delivered' AND json_type(e.data,'$.resultId')='text'
       AND json_extract(e.data,'$.sessionId')=? AND json_extract(e.data,'$.turn')=? AND json_extract(e.data,'$.endSeq')=?
       AND coalesce(json_extract(e.data,'$.explicit'),0)=0 AND t.botId=?
       AND (? IS NULL OR json_extract(e.data,'$.messageId')=?) ORDER BY e.id`)
     .all(sessionId, turn, endSeq, botId, messageId ?? null, messageId ?? null);
-  return rows.map((row) => ({ taskId: String(row.taskId), resultId: String(row.resultId) }));
+  return rows.map((row) => ({
+    taskId: String(row.taskId),
+    resultId: String(row.resultId),
+    ...(row.nativeDelivery === 1 ? { nativeDelivery: true } : {}),
+  }));
 }
 
 export function readChatDeliveryStatus(

@@ -138,7 +138,6 @@ export async function smokeResultAttachments({
       );
     }, 'reviewable Worker result');
     await wait(async () => (await inspect()).status === 'idle', 'manager reply to review');
-    await say(`DF14_SHOW_RESULT:${task.id}`);
     const current = await wait(async () => {
       const value = await detail();
       return value.chatDelivery.state === 'delivered' && value;
@@ -161,11 +160,15 @@ export async function smokeResultAttachments({
       chat.events.find((event) => event.seq === receipt.endSeq)?.data.reason.kind,
       'completed',
     );
-    assert.ok(
-      chat.assistantTexts.some((text) =>
-        text.includes(`${origin.base}/#super-bot-task=${task.id}&resultId=${result.id}`),
-      ),
-    );
+    const { turn, endSeq, messageId } = receipt;
+    const delivery = await call(origin, 'chat.delivery', {
+      sessionId: bot.managerId,
+      turn,
+      endSeq,
+      messageId,
+    });
+    assert.equal(delivery.deliveries.length, 1);
+    assert.equal(delivery.deliveries[0].resultId, result.id);
     return {
       id: result.id,
       runId: run.id,

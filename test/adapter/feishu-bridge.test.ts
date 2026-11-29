@@ -18,6 +18,7 @@ import type {
 } from '../../src/feishu-types.ts';
 import { Managers } from '../../src/manager.ts';
 import { AppError, type ManagerBinding } from '../../src/model.ts';
+import { beginFeishuDelivery, FEISHU_SEND_DEDUP_MS } from '../../src/store/feishu-delivery.ts';
 import { Store } from '../../src/store.ts';
 import { workUrl } from '../../src/work-links.ts';
 
@@ -416,6 +417,112 @@ test('the group receives named shortcuts only for the exact committed assistant 
     `已完成。\n\n在运行 Bot 的电脑上查看完整交付：${href}\n交付说明：${doc}`,
   );
   assert.equal(f.sent.find((message) => message.chatId === f.bb.chatId)?.text, reply);
+});
+
+test('registered delivery waits through reconnect and restart for native proof, on the original binding', async (t) => {
+  const f = await fixture(t);
+  const primary = 'https://review.example.invalid/c/project/+/1842763';
+  const secondary = 'https://docs.example.invalid/other-artifact';
+  const makeDelivery = (owner: typeof f.a, goal: string) => {
+    const { store } = f;
+    const task = store.createTask(`task:${goal}`, {
+      botId: owner.bot.id,
+      goal,
+      scope: 'Read synthetic material',
+      acceptance: 'Register the selected review',
+      reviewPolicy: 'human',
+    });
+    const binding = store.beginBinding(`binding:${goal}`, task.id, task.rowVersion, tmpdir());
+    store.confirmBinding(binding.id, binding.requestedSessionId);
+    const run = store.reserveRun(`run:${goal}`, task.id, store.getTask(task.id).rowVersion);
+    store.saveRunMessage(run.id, `work:${goal}`, '{}');
+    store.claimDispatch(run.id);
+    store.inputEntered(run.id, `work:${goal}`, 1);
+    const { resultId } = store.workerReport(run.id, `report:${goal}`, {
+      kind: 'ready',
+      summary: 'Checked the reviews',
+      checks: 'Synthetic evidence',
+      evidence: [
+        { path: join(tmpdir(), 'synthetic-feishu-delivery.md'), bytes: 1, sha256: 'synthetic' },
+      ],
+      links: { a: secondary, review: primary },
+      primaryLink: 'review',
+    });
+    store.settleRun(run.id);
+    assert.ok(resultId);
+    store.managerDeliver(`deliver:${goal}`, owner.bot.id, owner.agent.id, `call:${goal}`, {
+      taskId: task.id,
+      resultId,
+      text: `Outcome for ${goal}`,
+    });
+    return { task, resultId, sessionId: owner.agent.id, goal };
+  };
+  const outbound = (resultId: string) =>
+    f.store.db
+      .prepare(`SELECT id,state,attempts,payload FROM outbox
+    WHERE kind='feishu.delivery' AND json_extract(payload,'$.resultId')=?`)
+      .get(resultId);
+  const confirm = (delivery: ReturnType<typeof makeDelivery>) =>
+    f.store.managerNotificationDelivered(
+      `manager-event:delivery:${delivery.resultId}`,
+      delivery.sessionId,
+      { turn: 1, seq: 12, endSeq: 13, messageId: `native:${delivery.goal}` },
+    );
+
+  f.connection('reconnecting');
+  const current = makeDelivery(f.a, 'alpha');
+  const revoked = makeDelivery(f.b, 'beta');
+  const expired = makeDelivery(f.a, 'prior uncertainty');
+  const expiredRow = outbound(expired.resultId);
+  assert.ok(expiredRow && typeof expiredRow.id === 'string');
+  assert.ok(
+    beginFeishuDelivery(
+      f.store.db,
+      expiredRow.id,
+      'Previous attempt',
+      Date.now() - FEISHU_SEND_DEDUP_MS,
+    ),
+  );
+  assert.equal(outbound(current.resultId)?.state, 'pending');
+  assert.equal(outbound(revoked.resultId)?.state, 'pending');
+  await f.reopen();
+  await tick();
+  assert.equal(f.sent.length, 0);
+  assert.equal(outbound(current.resultId)?.state, 'pending');
+  f.groups.unbind(f.b.bot.id, f.bb.id);
+  await f.bind(f.b.bot.id, f.bb.chatId);
+  confirm(expired);
+  f.connection('reconnected');
+  await tick();
+  assert.equal(f.sent.length, 0);
+  assert.equal(outbound(expired.resultId)?.state, 'unknown');
+  assert.equal(outbound(expired.resultId)?.attempts, 1);
+  assert.match(f.bridge.status(f.a.bot.id).error ?? '', /飞书投递未确认/);
+
+  confirm(revoked);
+  confirm(current);
+  confirm(current);
+  f.connection('reconnected');
+  await tick();
+  assert.equal(f.sent.length, 1);
+  const message = f.sent[0]!;
+  assert.equal(message.chatId, f.aa.chatId);
+  assert.ok(message.text.startsWith('Outcome for alpha\n\n'));
+  assert.ok(message.text.includes(primary));
+  assert.ok(!message.text.includes(secondary));
+  assert.ok(
+    message.text.includes(
+      workUrl({ kind: 'result', taskId: current.task.id, resultId: current.resultId }),
+    ),
+  );
+  assert.equal(outbound(current.resultId)?.state, 'done');
+  assert.equal(outbound(current.resultId)?.attempts, 1);
+  assert.equal(outbound(expired.resultId)?.state, 'unknown');
+  assert.equal(f.bridge.status(f.a.bot.id).error, undefined);
+  await f.reopen();
+  await tick();
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.bridge.status(f.a.bot.id).error, undefined);
 });
 
 test('authorized Feishu turn can create, answer and rework in the real Manager while keeping the native owner distinct', async (t) => {

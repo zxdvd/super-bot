@@ -45,6 +45,43 @@ await probe({ action: 'select-test-model', sessionId: manager.sessionId });
 const say = (text) => probe({ action: 'native-prompt', sessionId: manager.sessionId, text });
 const inspect = () => probe({ action: 'inspect-session', sessionId: manager.sessionId });
 const page = () => call('task.list', { botId: bot.id });
+async function checkDelivery(taskId, resultId, label) {
+  const { current, session } = await wait(async () => {
+    const session = await inspect();
+    const current = await call('task.detail', { id: taskId, sessionId: manager.sessionId });
+    return (
+      session.status === 'idle' &&
+      !session.pending &&
+      current.chatDelivery?.state === 'delivered' &&
+      current.deliveredResult?.id === resultId && { current, session }
+    );
+  }, label);
+  const records = current.events.filter(
+    (event) => event.kind === 'manager.delivered' && JSON.parse(event.data).resultId === resultId,
+  );
+  assert.equal(records.length, 1);
+  const { sessionId, turn, endSeq, messageId } = JSON.parse(records[0].data);
+  assert.equal(sessionId, manager.sessionId);
+  assert.ok(
+    session.events.some(
+      (event) =>
+        event.seq === endSeq && event.type === 'turn/end' && event.data.reason.kind === 'completed',
+    ),
+  );
+  const { deliveries } = await call('chat.delivery', { sessionId, turn, endSeq, messageId });
+  assert.equal(deliveries.length, 1);
+  const [entry] = deliveries;
+  assert.equal(entry.taskId, taskId);
+  assert.equal(entry.resultId, resultId);
+  assert.equal(entry.nativeDelivery, true);
+  assert.equal(entry.deliveryText, current.deliveredResult.deliveryText);
+  assert.ok(
+    session.assistantTexts.some(
+      (text) => text.includes(entry.deliveryText) && !text.includes('/api/super-bot-file?'),
+    ),
+  );
+  return entry;
+}
 await say('你好，请简短介绍职责。');
 assert.equal((await page()).total, 0);
 await say('请用 Shell 做一次只读查询，直接告诉我结果，不创建任务。');
@@ -80,22 +117,8 @@ const source = JSON.parse(detail.events.find((e) => e.kind === 'task.created').d
 assert.equal(source.text, request);
 assert.equal(source.sessionId, manager.sessionId);
 const download = `/api/super-bot-file?resultId=${detail.result.id}&index=0`;
-const resultLink = (taskId, resultId) =>
-  `${client.base}/#super-bot-task=${taskId}&resultId=${resultId}`;
-await wait(async () => {
-  const session = await inspect();
-  const current = await call('task.detail', { id: task.id });
-  return (
-    session.status === 'idle' &&
-    current.chatDelivery?.state === 'delivered' &&
-    session.assistantTexts.some(
-      (text) =>
-        !text.includes(client.base + download) &&
-        text.includes(resultLink(task.id, detail.result.id)) &&
-        text.includes('已按验收条件完成'),
-    )
-  );
-}, 'versioned delivery in original chat');
+const entry = await checkDelivery(task.id, detail.result.id, 'versioned delivery in original chat');
+assert.match(entry.deliveryText, /已按验收条件完成/);
 assert.equal(detail.result.humanAcceptedAt, null);
 assert.equal(detail.progress.acceptance.actor, 'bot');
 assert.equal(task.reviewPolicy, 'bot');
@@ -118,14 +141,7 @@ assert.equal((await page()).total, 1);
 assert.equal(detail.result.humanAcceptedAt, null);
 assert.equal(detail.progress.acceptance.actor, 'bot');
 assert.equal(detail.input.content, '再加一句结论。');
-await wait(async () => {
-  const s = await inspect();
-  return (
-    s.status === 'idle' &&
-    !s.pending &&
-    s.assistantTexts.some((text) => text.includes(resultLink(task.id, detail.result.id)))
-  );
-}, 'versioned delivery after rework');
+await checkDelivery(task.id, detail.result.id, 'versioned delivery after rework');
 const linkedOld = await call('task.detail', {
   id: task.id,
   sessionId: manager.sessionId,
@@ -233,17 +249,11 @@ assert.equal(
   await (await client.get(`/api/super-bot-file?resultId=${cliDetail.result.id}&index=0`)).text(),
   'LOCAL_CLI_OK\n',
 );
-await wait(async () => {
-  const s = await inspect();
-  const detail = await call('task.detail', { id: cliTask.id });
-  return (
-    s.status === 'idle' &&
-    s.assistantTexts.some((text) => text.includes(resultLink(cliTask.id, cliDetail.result.id))) &&
-    detail.events.some(
-      (e) => e.kind === 'manager.delivered' && JSON.parse(e.data).resultId === cliDetail.result.id,
-    )
-  );
-}, 'CLI result is reconciled in the original chat');
+await checkDelivery(
+  cliTask.id,
+  cliDetail.result.id,
+  'CLI result is reconciled in the original chat',
+);
 assert.equal(cliDetail.result.humanAcceptedAt, null);
 assert.equal((await page()).total, 3);
 const result = {
