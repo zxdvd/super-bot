@@ -24,3 +24,5 @@
 模型由试用者在 DSH 配置。Worker 默认使用原生 Full Access，`fullAccess: false` 保留 files 模式并关闭 Bot 的原生查询工具。Markdown 记忆支持显式保存默认工作约定、创建任务时保留约定快照，以及引用手工维护的决策。macOS Desktop 的同机只读配对已经有隔离 Host 验证。自动长期记忆、外部订阅、Bot 协商、独立 App/Web、第二执行引擎和云端部署仍后置。
 
 权威方案见 [聊天主流程](specs/changes/2026-11-super-bot-mvp/06-chat-first.md)，实施与证据维护在 [任务清单](specs/changes/2026-11-super-bot-mvp/tasks.md)。
+
+下一轮待开发的[项目委托规格](specs/changes/2026-11-project-mandates/README.md)覆盖一项委托跨多个 Task、按已验证结果选择下一步，以及外部条件满足后的接续。[验收场景](specs/changes/2026-11-project-mandates/tasks.md)包含两种结果分支和跨宿主重启的完整案例。
