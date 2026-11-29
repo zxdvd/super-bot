@@ -1,3 +1,4 @@
+import { readReview } from './review-source.ts';
 import {
   inspectPriorTools,
   type ProbeEvidence,
@@ -24,7 +25,8 @@ import {
   GIT_STATUS_QUERY,
   WORKER_QUERY_TOOL,
   gitWorkingTreeStatus,
-  parseGitStatusQuery,
+  REVIEW_STATE_QUERY,
+  workerQueryKind,
 } from './git-status-query.ts';
 import {
   freezeMessage,
@@ -242,6 +244,7 @@ export class DshExecution {
   private recoveryTreeChecks = new WeakMap<Agent, Promise<boolean>>();
   private deletedRuns = new Map<string, AbortController>();
   private disposed = false;
+  private reviewStop = new AbortController();
   readonly policy: WorkdirPolicy;
   constructor(
     private ctx: Context,
@@ -308,6 +311,13 @@ export class DshExecution {
                 description:
                   'Stage only. Specific milestone reached while another authorized step remains.',
               },
+              reviewHandled: {
+                type: 'array',
+                items: { type: 'string' },
+                uniqueItems: true,
+                description:
+                  'On review follow-up stage reports, list only the keys from this batch’s facts that have a verified disposition. Remaining keys stay pending.',
+              },
               evidenceRef: {
                 type: 'string',
                 description:
@@ -358,6 +368,9 @@ export class DshExecution {
               primaryLink: data.primaryLink as WorkReport['primaryLink'],
               stage: data.stage as WorkReport['stage'],
               evidenceRef: data.evidenceRef as WorkReport['evidenceRef'],
+              ...(data.reviewHandled !== undefined
+                ? { reviewHandled: data.reviewHandled as string[] }
+                : {}),
             };
             if (
               (report.kind === 'ready' || report.kind === 'stage') &&
@@ -614,10 +627,12 @@ export class DshExecution {
           {
             name: WORKER_QUERY_TOOL,
             description:
-              'Read-only Git working tree status in the bound task directory. Reports available HEAD and staged, unstaged and untracked paths. Use for the opening Git baseline and working tree checks. No shell, path or flags.',
+              'Read the bound working tree (git-working-tree-status), or fetch current authoritative feedback on this review Task’s exact MR/CR (review-state). Supply only kind.',
             parameters: {
               type: 'object',
-              properties: { kind: { type: 'string', enum: [GIT_STATUS_QUERY] } },
+              properties: {
+                kind: { type: 'string', enum: [GIT_STATUS_QUERY, REVIEW_STATE_QUERY] },
+              },
               required: ['kind'],
               additionalProperties: false,
             },
@@ -647,7 +662,7 @@ export class DshExecution {
               ) {
                 throw new AppError('query-scope', '没有绑定到此会话与轮次的任务授权。');
               }
-              const { kind } = parseGitStatusQuery(args);
+              const kind = workerQueryKind(args);
               const binding = this.store.getBinding(run.bindingId);
               const authorize = () => {
                 exec.signal.throwIfAborted();
@@ -665,6 +680,15 @@ export class DshExecution {
                   this.store.finalReport(run.id)
                 ) {
                   throw new AppError('query-scope', '原任务或当前工具授权已改变。');
+                }
+                if (kind === REVIEW_STATE_QUERY) {
+                  this.checkReviewSources(run);
+                  if (
+                    task.controlMode !== 'auto' ||
+                    task.lifecycle !== 'open' ||
+                    this.store.taskClose(task.id)
+                  )
+                    throw new AppError('review-scope', '评审跟进已暂停或关闭。');
                 }
                 this.assertDirectory(agent, binding.cwd);
               };
@@ -689,6 +713,29 @@ export class DshExecution {
                   );
                 }
                 return prior.result;
+              }
+              if (kind === REVIEW_STATE_QUERY) {
+                const target = this.store.reviewWatches.targetForRun(run.id);
+                if (!target)
+                  throw new AppError('review-scope', '此轮只可读回已登记的同一评审对象。');
+                const snapshot = await readReview(
+                  target,
+                  this.options,
+                  AbortSignal.any([
+                    exec.signal,
+                    this.reviewStop.signal,
+                    AbortSignal.timeout(30_000),
+                  ]),
+                );
+                authorize();
+                const result = {
+                  status: 'ok' as const,
+                  message: target.url + ' ' + snapshot.state + ' ' + snapshot.head,
+                  url: target.url,
+                  ...snapshot,
+                };
+                this.store.recordReadQueryReceipt(run.id, exec.callId, { ...identity, result });
+                return result;
               }
               const result = await gitWorkingTreeStatus(binding.cwd, exec.signal, authorize);
               authorize();
@@ -999,7 +1046,13 @@ export class DshExecution {
                 : undefined,
             });
           validate();
-          this.deliverRun(run, agent, binding, this.store.ownerRecoveryForRun(run.id));
+          await this.deliverChecked(
+            run,
+            agent,
+            binding,
+            this.store.ownerRecoveryForRun(run.id),
+            validate,
+          );
         } finally {
           leave();
         }
@@ -1199,7 +1252,7 @@ export class DshExecution {
         try {
           configureRole(this.ctx, agent, 'worker', this.options);
           if (inherited) agent.model.select(inherited);
-          this.deliverRun(next, agent, binding);
+          await this.deliverChecked(next, agent, binding, undefined, authorize);
         } catch {
           this.store.runRecovery(next.id, '续轮投递待核对，保留占用。');
         }
@@ -1622,7 +1675,62 @@ export class DshExecution {
       this.store.runRecovery(run.id, '配置本次执行会话时失败，尚未投递。请核对原生会话。');
       return this.store.getRun(run.id);
     }
-    return this.deliverRun(run, agent, b);
+    return this.deliverChecked(run, agent, b, undefined, authorize);
+  }
+  private checkReviewSources(run: Run): void {
+    const task = this.store.getTask(run.taskId);
+    this.store.mandates.canDispatch(task);
+    if (
+      this.store
+        .unsentDispatchFeishuSources(run)
+        .some(
+          (source) =>
+            this.store.botForSession(source.sessionId)?.id !== task.botId ||
+            !this.unsentSourceCheck?.(source, task.botId),
+        )
+    )
+      throw new AppError('review-scope', '原对话或飞书本人绑定已改变。');
+  }
+  private async deliverChecked(
+    run: Run,
+    agent: Agent,
+    b: Binding,
+    recovery?: { note: string | null },
+    authorize = () => {},
+  ): Promise<Run> {
+    const target = this.store.reviewWatches.targetForRun(run.id);
+    if (target) {
+      const generation = this.store.reviewWatches.preflightGeneration(run.id);
+      // Only an exact, still-unsent native input can be released or replaced here.
+      try {
+        authorize();
+        this.checkReviewSources(run);
+        const snapshot = await readReview(
+          target,
+          this.options,
+          AbortSignal.any([this.reviewStop.signal, AbortSignal.timeout(30_000)]),
+        );
+        if (this.disposed) return run;
+        if (!this.store.isUnsentDispatch(this.store.getRun(run.id)))
+          return this.store.getRun(run.id);
+        authorize();
+        this.checkReviewSources(run);
+        this.store.dispatchBinding(this.store.getRun(run.id));
+        this.assertQuiet(agent);
+        this.assertDirectory(agent, b.cwd);
+        if (!this.store.reviewWatches.preflight(run.id, snapshot, generation))
+          return this.store.getRun(run.id);
+      } catch (error) {
+        if (this.disposed) return run;
+        this.store.reviewWatches.preflightFailure(
+          run.id,
+          error instanceof Error ? error.message : '评审派发前读取失败。',
+          generation,
+        );
+        return this.store.getRun(run.id);
+      }
+    }
+    return this.deliverRun(run, agent, b, recovery);
   }
   private deliverRun(run: Run, agent: Agent, b: Binding, recovery?: { note: string | null }): Run {
     if (this.running.has(run.id) || run.finishedAt !== null) return this.store.getRun(run.id);
@@ -1652,7 +1760,15 @@ export class DshExecution {
         this.store.workerSupplements(run),
       );
       const context = folder ? { ...work!.context, outputDirectory: folder } : work?.context;
-      const message = createWorkerRunMessage(run, input, standing, prompt, recovery, context);
+      const message = createWorkerRunMessage(
+        run,
+        input,
+        standing,
+        prompt,
+        recovery,
+        context,
+        this.store.reviewWatches.input(run.id),
+      );
       input = this.store.saveRunMessage(run.id, message.id, JSON.stringify(message));
     }
     const releaseAction = this.store.gitLabReleaseForRun(run);
@@ -2613,7 +2729,7 @@ export class DshExecution {
       )
         return null;
       try {
-        const { kind } = parseGitStatusQuery(JSON.parse(call.args));
+        const kind = workerQueryKind(JSON.parse(call.args));
         if (receipt.kind === kind && call.resultText === JSON.stringify(receipt.result))
           return receipt;
       } catch {
@@ -3104,7 +3220,7 @@ export class DshExecution {
           try {
             configureRole(this.ctx, agent, 'worker', this.options);
             if (inherited) agent.model.select(inherited);
-            const launched = this.deliverRun(next, agent, binding);
+            const launched = await this.deliverChecked(next, agent, binding, undefined, authorize);
             if (launched.state !== 'interrupted') {
               const entered = this.store.getRunInput(next.id).state === 'entered';
               return {
@@ -3399,7 +3515,13 @@ export class DshExecution {
       try {
         configureRole(this.ctx, agent, 'worker', this.options);
         this.assertRecoveryQuiet(agent, target.run?.id);
-        return this.deliverRun(run, agent, binding, { note: target.run?.note ?? null });
+        return await this.deliverChecked(
+          run,
+          agent,
+          binding,
+          { note: target.run?.note ?? null },
+          authorize,
+        );
       } catch {
         // The new Run is already reserved. Preserve its receipt and quarantine any unknown delivery.
         this.store.runRecovery(run.id, '新执行未能确认开始。请检查原生会话；没有自动重投。');
@@ -3629,6 +3751,7 @@ export class DshExecution {
   }
   async dispose(): Promise<void> {
     this.disposed = true;
+    this.reviewStop.abort();
     this.autoTurns.clear();
     for (const timer of this.unsentRetryTimers.values()) clearTimeout(timer);
     this.unsentRetryTimers.clear();

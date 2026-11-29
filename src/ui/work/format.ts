@@ -10,9 +10,19 @@ import {
 } from '../../model.ts';
 import type { Detail } from './types.ts';
 
-export function canStartTask({ binding, task, wait, autoDispatchPending }: Detail): boolean {
+export function canStartTask({
+  binding,
+  task,
+  wait,
+  autoDispatchPending,
+  reviewWatch,
+}: Detail): boolean {
   return (
-    binding?.state === 'ready' && task.status === 'unscheduled' && !wait && !autoDispatchPending
+    !reviewWatch &&
+    binding?.state === 'ready' &&
+    task.status === 'unscheduled' &&
+    !wait &&
+    !autoDispatchPending
   );
 }
 
@@ -291,6 +301,13 @@ export function stageText(task: Task, readOnly = false): string {
     if (!requiresHumanAcceptance(task)) return resultReviewLabel(task);
     if (task.activity === 'working') return 'Bot 跟进中';
   }
+  if (task.status === 'unscheduled' && task.controlMode === 'auto' && task.reviewFollowUp)
+    return {
+      reading: '正在读取评审',
+      waiting: '等待评审变化',
+      pending: '评审反馈待处理',
+      unavailable: '评审读回待重试',
+    }[task.reviewFollowUp];
   if (task.activity === 'working' && s === 'waiting') return '等待自动跟进';
   if (s === 'waiting' && task.controlMode === 'paused') return labels.paused;
   if (s === 'waiting' && task.waitingForPrerequisite) return '任务受阻';

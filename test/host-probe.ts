@@ -1,3 +1,4 @@
+import { reviewAnswer, reviewFixtureBatch, reviewQuestion } from './review-host-fixture.ts';
 import { fixtureCharter, fixtureDecision } from './mandate-host-fixture.ts';
 /** Deterministic adapter inside the real, isolated DSH host. Never shipped in lib/. */
 import type { Context } from '@deepseek-ai/cordis';
@@ -313,6 +314,21 @@ class ProbeAdapter extends LlmAdapter {
       const lateAppend =
         trigger?.source?.kind === 'user' ? text.match(/^LATE_JOB_APPEND ([a-f0-9-]{36}) /) : null;
       const later = trigger ? options.messages.slice(options.messages.indexOf(trigger) + 1) : [];
+      if (trigger?.source?.kind === 'user' && text.startsWith('REVIEW_WATCH_')) {
+        const [goal, reviewUrl, path] = text.split('\n');
+        if (!later.some((message) => message.role === 'tool'))
+          yield* probeTool('super_bot_manage', {
+            action: 'create',
+            goal,
+            reviewUrl,
+            userInstruction: text,
+            workdir: { mode: 'existing', path },
+            scope: '持续跟进原链接，处理评审意见，允许在该讨论下发布一次测试回复。',
+            acceptance: '合并后核对确切提交并交付验收记录。',
+          });
+        else yield* probeText('已登记评审跟进。');
+        return;
+      }
       if (text.startsWith('MANDATE_COMMISSION ')) {
         if (!later.some((m) => m.role === 'tool'))
           yield* probeTool('super_bot_manage', {
@@ -911,7 +927,7 @@ class ProbeAdapter extends LlmAdapter {
           };
         else if (
           trigger?.source?.kind === 'user' &&
-          (text === '读者是新同事，保持简短。' || text === '再加一句结论。')
+          ['读者是新同事，保持简短。', '再加一句结论。', reviewAnswer].includes(text)
         )
           plan = { action: 'list' };
         else if (trigger?.source?.kind === 'super-bot-manager') {
@@ -928,7 +944,7 @@ class ProbeAdapter extends LlmAdapter {
         }[];
         const feedback =
           trigger?.source?.kind === 'user' &&
-          (text === '读者是新同事，保持简短。' || text === '再加一句结论。');
+          ['读者是新同事，保持简短。', '再加一句结论。', reviewAnswer].includes(text);
         const target = feedback
           ? tasks.find((t) =>
               text === '再加一句结论。'
@@ -994,7 +1010,7 @@ class ProbeAdapter extends LlmAdapter {
           };
         else if (
           trigger?.source?.kind === 'user' &&
-          text === '读者是新同事，保持简短。' &&
+          ['读者是新同事，保持简短。', reviewAnswer].includes(text) &&
           value.pendingQuestions?.[0]
         )
           plan = {
@@ -1028,6 +1044,13 @@ class ProbeAdapter extends LlmAdapter {
           value.task.lifecycle === 'review' &&
           !value.task.managerReviewed
         ) {
+          let acceptNote = '已通过 detail 读取文件内容：含标题、两项事实，并有回读记录。';
+          if (value.task.goal === 'REVIEW_WATCH_GITLAB') {
+            const batch = JSON.parse(value.files[0].text);
+            assert.equal(batch.state, 'merged');
+            assert.ok(batch.commit && value.result.checks.includes(batch.commit));
+            acceptNote = '已核对合并提交 ' + batch.commit;
+          }
           const rework =
             String(value.task.goal).includes('MANAGER_REWORK_LOOP') ||
             (String(value.task.goal).includes('MANAGER_REWORK_PROBE') &&
@@ -1038,9 +1061,7 @@ class ProbeAdapter extends LlmAdapter {
             expectedRowVersion: value.task.rowVersion,
             resultId: value.result.id,
             verdict: rework ? 'rework' : 'accept',
-            note: rework
-              ? '请补充修订说明后重新提交。'
-              : '已通过 detail 读取文件内容：含标题、两项事实，并有回读记录。',
+            note: rework ? '请补充修订说明后重新提交。' : acceptNote,
           };
         } else if (value.task.status === 'unscheduled')
           plan = {
@@ -1386,6 +1407,79 @@ class ProbeAdapter extends LlmAdapter {
       const calls = later.flatMap((m) =>
         m.content.filter((b) => b.type === 'tool-call').map((b) => b.name),
       );
+      if (goal.startsWith('REVIEW_WATCH_')) {
+        const batch = reviewFixtureBatch(body);
+        const file = join(cwd, runId + '.json');
+        if (!calls.includes('super_bot_query')) {
+          yield* probeTool('super_bot_query', { kind: 'review-state' });
+          return;
+        }
+        // Only actual registered tool output can authorize the fixture's write on this head.
+        const query = later.find((message) => message.role === 'tool');
+        assert.ok(query);
+        const observed = JSON.parse(messageText(query));
+        assert.equal(observed.status, 'ok');
+        assert.equal(observed.url, batch.url);
+        assert.equal(observed.head, batch.head);
+        assert.equal(observed.state, batch.state);
+        for (const [key, value] of Object.entries(batch.facts))
+          assert.equal(observed.facts[key], value);
+        if (goal === 'REVIEW_WATCH_GERRIT' && batch.state === 'open') {
+          if (!previous.length) {
+            if (!calls.includes('super_bot_report'))
+              yield* probeTool('super_bot_report', { kind: 'waiting', summary: reviewQuestion });
+            else yield* probeText('等待本人回答。');
+            return;
+          }
+          assert.ok(
+            body.includes(reviewAnswer),
+            'the original owner answer reached the same Worker',
+          );
+        }
+        if (
+          batch.state === 'open' &&
+          Object.values(batch.facts).some((v) => v.includes('HOLD_REVIEW_ONE')) &&
+          !calls.includes('bash')
+        ) {
+          yield* probeTool('bash', {
+            description: '核对本地评审并跟进原讨论',
+            command: 'node reply.cjs ' + batch.head,
+          });
+        } else if (!calls.includes('write')) {
+          yield* probeTool('write', { file_path: file, content: JSON.stringify(batch) });
+        } else if (!calls.includes('super_bot_report')) {
+          assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), batch);
+          if (calls.includes('bash') && options.sessionId) {
+            assert.equal(readFileSync(join(cwd, 'reply-receipt'), 'utf8'), batch.head);
+            await new Promise<void>((release) =>
+              this.stalled.set(options.sessionId!, { release, signal: options.signal }),
+            );
+            this.stalled.delete(options.sessionId);
+            options.signal?.throwIfAborted();
+          }
+          const checks =
+            'Registered review-state read and saved batch for ' +
+            batch.url +
+            ' ' +
+            (batch.commit ?? batch.head);
+          yield* probeTool(
+            'super_bot_report',
+            batch.state === 'merged'
+              ? { kind: 'ready', summary: 'Merged ' + batch.commit, checks, files: [file] }
+              : batch.state === 'closed'
+                ? { kind: 'blocked', summary: 'Abandoned or closed ' + batch.head, checks }
+                : {
+                    kind: 'stage',
+                    stage: 'Review ' + batch.version,
+                    reviewHandled: Object.keys(batch.facts),
+                    evidenceRef: file,
+                    checks,
+                    summary: 'Processed ' + batch.state + ' ' + batch.head,
+                  },
+          );
+        } else yield* probeText('处置回执已提交。');
+        return;
+      }
       if (goal.startsWith('MANDATE_STEP_')) {
         const step = goal.slice('MANDATE_STEP_'.length);
         const sha = context.match(/"commit":"([0-9a-f]{40})"/)?.[1] ?? '';

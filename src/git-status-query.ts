@@ -5,6 +5,8 @@ import { promisify } from 'node:util';
 import { AppError } from './model.ts';
 
 export const GIT_STATUS_QUERY = 'git-working-tree-status';
+export const REVIEW_STATE_QUERY = 'review-state';
+export type WorkerQueryKind = typeof GIT_STATUS_QUERY | typeof REVIEW_STATE_QUERY;
 export const WORKER_QUERY_TOOL = 'super_bot_query';
 export type GitStatusResult = {
   status: 'ok' | 'unavailable';
@@ -41,6 +43,18 @@ export function parseGitStatusQuery(value: unknown): { kind: typeof GIT_STATUS_Q
     throw new AppError('invalid-query', '请选择固定的 Git 工作区状态查询。');
   }
   return { kind: GIT_STATUS_QUERY };
+}
+
+export function workerQueryKind(args: unknown): WorkerQueryKind {
+  if (
+    args &&
+    typeof args === 'object' &&
+    'kind' in args &&
+    args.kind === REVIEW_STATE_QUERY &&
+    Object.keys(args).length === 1
+  )
+    return REVIEW_STATE_QUERY;
+  return parseGitStatusQuery(args).kind;
 }
 
 export async function gitWorkingTreeStatus(

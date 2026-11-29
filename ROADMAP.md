@@ -21,8 +21,10 @@
 
 已有 SB-00～14 保留：Bot/任务账本、Manager 与 Worker、普通会话、文件证据、返工、停止恢复、并发预算、备份和安装生命周期。复用一个 SQLite、现有 Outbox 与 DSH 原生聊天；只补入口、对话行为和必要工具，不重做 Agent Loop 或聊天数据库。旧测试作为底层回归基线，新体验单独验收。
 
-模型由试用者在 DSH 配置。Worker 默认使用原生 Full Access，`fullAccess: false` 保留 files 模式并关闭 Bot 的原生查询工具。Markdown 记忆支持显式保存默认工作约定、创建任务时保留约定快照，以及引用手工维护的决策。macOS Desktop 的同机只读配对已经有隔离 Host 验证。自动长期记忆、外部订阅、Bot 协商、独立 App/Web、第二执行引擎和云端部署仍后置。
+模型由试用者在 DSH 配置。Worker 默认使用原生 Full Access，`fullAccess: false` 保留 files 模式并关闭 Bot 的原生查询工具。Markdown 记忆支持显式保存默认工作约定、创建任务时保留约定快照，以及引用手工维护的决策。macOS Desktop 的同机只读配对已经有隔离 Host 验证。自动长期记忆、通用外部订阅、Bot 协商、独立 App/Web、第二执行引擎和云端部署仍后置。
 
 权威方案见 [聊天主流程](specs/changes/2026-11-super-bot-mvp/06-chat-first.md)，实施与证据维护在 [任务清单](specs/changes/2026-11-super-bot-mvp/tasks.md)。
 
 项目委托已进入一周试用。一个委托可以跨多个 Task，根据已验收结果决定后续工作，在原 MR 或流水线满足条件后自动接续。观察重点是哪些步骤仍要本人催促，以及哪些决定应该找本人。跨项目排序等试用反馈后再定。[规格](specs/changes/2026-11-project-mandates/README.md) · [验收记录](specs/changes/2026-11-project-mandates/evidence.md)
+
+代码评审跟进进入试用。已知 MR/CR 的意见回到同一项工作，等待期间释放运行名额。可以从原对话或项目委托发起。[方案与验收](specs/changes/2026-11-review-followup/README.md)

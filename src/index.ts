@@ -102,6 +102,9 @@ export const Config = Schema.object({
     .description(
       '默认开启 Bot 查询工具（含 Shell）及 Worker 原生 Full Access；false 关闭 Bot 原生工具并将 Worker 限为任务目录文件工具',
     ),
+  gerritObserverOrigin: Schema.string().description(
+    '允许持续跟进的 Gerrit HTTPS 实例，例如 https://review.example.com',
+  ),
   gitLabObserverOrigin: Schema.string().description(
     '可选。GitLab 阶段条件的可信 HTTPS 来源，例如 https://gitlab.example.com；只读令牌由宿主启动环境提供',
   ),
@@ -204,7 +207,12 @@ export async function apply(
   const mirror = await mirrorReady;
   execution.install();
   managers.install();
-  stopStageObservation = startStageObservation(store, config.gitLabObserverOrigin);
+  stopStageObservation = startStageObservation(
+    store,
+    config.gitLabObserverOrigin,
+    undefined,
+    config.gerritObserverOrigin,
+  );
   const feishu = await (feishuReady = startFeishuHost(
     ctx,
     store,

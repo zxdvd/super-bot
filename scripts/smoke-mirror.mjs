@@ -136,6 +136,7 @@ async function patch(
     data = roles[role].data,
     fullAccess = false,
     gitLabObserverOrigin,
+    gerritObserverOrigin,
     allowedRoots,
   } = {},
 ) {
@@ -153,6 +154,7 @@ async function patch(
           fullAccess,
           managerWakesPerHour,
           gitLabObserverOrigin,
+          gerritObserverOrigin,
           allowedRoots,
           ...(paired ? { mirrorDir } : {}),
         },
@@ -164,11 +166,21 @@ async function patch(
 }
 
 const children = new Map();
-async function launch(role, generation, { path = process.env.PATH, testCa } = {}) {
+async function launch(
+  role,
+  generation,
+  { path = process.env.PATH, testCa, reviewFixture = false } = {},
+) {
   const { home, profile } = roles[role];
   const env = {
     PATH: path,
     ...(testCa && { NODE_EXTRA_CA_CERTS: testCa }),
+    ...(reviewFixture && {
+      SUPER_BOT_GERRIT_USER: 'fixture-worker',
+      SUPER_BOT_GERRIT_TOKEN: 'local-fixture',
+      SUPER_BOT_GITLAB_REVIEW_ACCOUNT_ID: '77',
+      SUPER_BOT_GERRIT_REVIEW_ACCOUNT_ID: '77',
+    }),
     HOME: shellHome,
     TMPDIR: tmp,
     DSH_HOME: home,
@@ -538,6 +550,19 @@ try {
     await smokeDispatchContinuity({
       base,
       bundle,
+      configure,
+      launch,
+      stop,
+      call,
+      makeBot,
+      probe,
+      wait,
+    });
+  } else if (process.env.SUPER_BOT_TEST_REVIEW_WATCH === '1') {
+    const { smokeReviewWatch } = await import('./smoke-review-watch.mjs');
+    await smokeReviewWatch({
+      data: roles.web.data,
+      base,
       configure,
       launch,
       stop,

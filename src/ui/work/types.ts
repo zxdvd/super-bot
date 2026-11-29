@@ -26,6 +26,16 @@ export type AuditEvent = { id: number; kind: string; data: string; createdAt: nu
 export type VisibleResult = Result &
   Partial<Pick<DeliveredResult, 'links' | 'deliveryText' | 'primaryLink'>>;
 export type Detail = {
+  reviewWatch?: {
+    url: string;
+    head: string | null;
+    state: 'unread' | 'open' | 'merged' | 'closed';
+    pendingCount: number;
+    lastDisposition: string | null;
+    error: string | null;
+    nextCheckAt: number | null;
+    observedAt: number | null;
+  } | null;
   mandate?: {
     goal: string;
     state: string;

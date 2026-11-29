@@ -1351,6 +1351,14 @@ export class Managers {
         };
         releaseSource = chatSource(owner);
       }
+      let reviewUrl: string | undefined;
+      if (data.reviewUrl !== undefined) {
+        const turn = this.ownerTurn(agent, authorize);
+        if (data.userInstruction !== turn.owner.text.trim() || authorizedRelease)
+          throw new AppError('review-scope', '持续跟进评审需要当前本人完整指示和唯一评审对象。');
+        releaseSource = chatSource(turn.owner);
+        reviewUrl = requiredText(data.reviewUrl, '评审链接', 2000);
+      }
       const created = this.store.createTask(
         requestId,
         {
@@ -1364,7 +1372,14 @@ export class Managers {
         releaseSource ?? source,
         override,
         authorizedRelease,
+        reviewUrl,
       );
+      if (reviewUrl)
+        return {
+          task: created,
+          reviewWatch: this.store.reviewWatches.detail(created.id),
+          message: '已登记持续跟进，完整读回有反馈时自动安排原任务。',
+        };
       if (!oneStep) return { task: created };
       authorize();
       const started = await this.startCreated(requestId, created.id, agent, authorize);
@@ -3994,6 +4009,7 @@ export class Managers {
           if (
             wakeFull() &&
             !event.id.startsWith('manager-event:stage-ready:') &&
+            !event.id.startsWith('manager-event:review-ready:') &&
             this.lateJobNotice(event)?.state !== 'ready' &&
             !JSON.parse(event.payload).deliveryOnly
           )
@@ -4027,6 +4043,44 @@ export class Managers {
               Date.now() + 30000,
             );
             continue;
+          }
+          if (
+            event.taskId &&
+            (event.id.startsWith('manager-event:review-ready:') ||
+              event.id.startsWith('manager-event:capacity:') ||
+              event.id.startsWith('manager-event:created:'))
+          ) {
+            const id = event.taskId,
+              watch = this.store.reviewWatches.detail(id);
+            if (watch) {
+              const key = 'manager-event:review-ready:' + id + ':' + watch.version;
+              if (
+                (event.id.startsWith('manager-event:review-ready:') && event.id !== key) ||
+                !this.store.reviewWatches.canStart(id)
+              ) {
+                this.store.settleManagerEvent(event.id);
+                continue;
+              }
+              const check = () => {
+                this.authority(agent.id, manager.id);
+                this.store.mandates.canDispatch(this.store.getTask(id));
+                this.checkStageSources(id);
+              };
+              const started = await this.startCreated(
+                'review-dispatch:' + id + ':' + watch.version,
+                id,
+                agent,
+                check,
+              );
+              if (started.run) this.store.settleManagerEvent(event.id);
+              else
+                this.store.deferManagerEvent(
+                  event.id,
+                  started.deferred ? '等待执行名额或工作目录。' : JSON.stringify(started),
+                  Date.now() + 5000,
+                );
+              continue;
+            }
           }
           if (event.taskId && event.id.startsWith('manager-event:settled:')) {
             const child = this.store.getTask(event.taskId);

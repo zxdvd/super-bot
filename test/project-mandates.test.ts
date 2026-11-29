@@ -388,3 +388,63 @@ test('S06 exact project, pipeline ID and commit come together from the trusted o
   assert.equal((await read({ id: 42, status: 'success', sha, web_url: url })).commit, sha);
   assert.equal((await read({ id: 42, status: 'failed', sha, web_url: url })).state, 'unsatisfied');
 });
+
+test('a mandate takes the review URL from its accepted MR result and continues from the verified merge', (t) => {
+  const f = setup(t),
+    mergeUrl = 'https://gitlab.example.invalid/group/a/-/merge_requests/17';
+  const task = f.decide(create());
+  const enter = (id: string, label: string) => {
+    const b = f.store.beginBinding(
+      label + '-prepare',
+      id,
+      f.store.getTask(id).rowVersion,
+      '/tmp/a',
+    );
+    f.store.claimBindingCreation(b.id);
+    f.store.confirmBinding(b.id, b.requestedSessionId);
+    const run = f.store.reserveRun(label + '-dispatch', id, f.store.getTask(id).rowVersion);
+    f.store.saveRunMessage(run.id, label, '{}');
+    assert.ok(f.store.claimDispatch(run.id));
+    f.store.inputEnqueued(run.id);
+    f.store.inputEntered(run.id, label, 2);
+    return run;
+  };
+  const accept = (id: string, runId: string, label: string, checks: string) => {
+    const { resultId } = f.store.workerReport(runId, label + '-report', {
+      kind: 'ready',
+      summary: label,
+      checks,
+      evidence: [{ path: '/tmp/a/out', sha256: 'd'.repeat(64), bytes: 8 }],
+      links: { MR: mergeUrl },
+    });
+    f.store.settleRun(runId);
+    f.store.managerReview(
+      label + '-review',
+      f.bot.id,
+      id,
+      f.store.getTask(id).rowVersion,
+      resultId!,
+      'accept',
+      checks,
+    );
+    return resultId!;
+  };
+  const first = enter(task, 'open'),
+    opened = accept(task, first.id, 'opened', 'MR exists');
+  const request = (reviewUrl: string) =>
+    create(['A'], { reviewUrl, evidence: [opened], goal: '跟进评审直到合并' });
+  assert.throws(() => f.decide(request(mergeUrl + '0')));
+  const follow = f.decide(request(mergeUrl));
+  f.reopen();
+  const [due] = f.store.reviewWatches.due();
+  assert.equal(due!.taskId, follow);
+  assert.equal(f.store.heldRuns().length, 0);
+  const commit = 'e'.repeat(40);
+  f.store.reviewWatches.observe(due!, { head: 'a'.repeat(40), state: 'merged', commit, facts: {} });
+  const merged = enter(follow, 'merged');
+  const accepted = accept(follow, merged.id, 'merged', commit);
+  const next = f.decide(create(['B'], { evidence: [accepted], goal: '在下游验证合入版本' }));
+  assert.equal(f.store.getTask(next).mandateId, f.id);
+  assert.ok(f.store.getTask(next).scope.includes(commit));
+  assert.equal(f.detail().children.length, 3);
+});

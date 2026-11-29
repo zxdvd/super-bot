@@ -3,7 +3,7 @@ import { containedPath } from './evidence.ts';
 import {
   WORKER_QUERY_TOOL,
   type GitStatusResult,
-  type GIT_STATUS_QUERY,
+  type WorkerQueryKind,
 } from './git-status-query.ts';
 import type { RunEvent } from './run-proof.ts';
 
@@ -46,7 +46,7 @@ export type PriorTools = {
   queries: {
     callId: string;
     callSeq: number;
-    kind: typeof GIT_STATUS_QUERY;
+    kind: WorkerQueryKind;
     result: Pick<GitStatusResult, 'status' | 'message'>;
   }[];
   potentialEffects: {
@@ -58,7 +58,7 @@ export type PriorTools = {
 };
 type QueryCall = { callId: string; callSeq: number; args: string; resultText: string };
 export type ReadQueryReceipt = {
-  kind: typeof GIT_STATUS_QUERY;
+  kind: WorkerQueryKind;
   cwd: string;
   turn: number;
   inputSeq: number;

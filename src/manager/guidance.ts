@@ -189,6 +189,7 @@ export function managerPrompt(
     DELIVERY_GUIDANCE,
     DELIVERY_ARTIFACTS,
     TASK_ADMISSION,
+    'When the owner asks to keep addressing comments, votes or CI on a named GitLab MR or Gerrit CR, create one task with reviewUrl and the complete original userInstruction. Capture explicitly authorized code changes, tests, replies and pushes in scope. Do not infer authority to push, vote, merge or post from feedback. A one-time review or status lookup has no subscription. For opening a new change and then following feedback, use a project mandate, first record the actual review link, then follow it. Use detail.reviewWatch for status and the existing pause/resume/close actions.',
     'For an explicit project mandate (follow a finite objective across independent tasks, future results or external waits), use mandate-create with the charter, concrete completion criteria, resolved repo paths, allowed actions and limits from the current owner. Single fixes and inquiries keep their normal path. Use mandate-list/detail for status and mandate-control with expectedRowVersion and the complete userInstruction for control, amendments and exact questions. Only revise authority on explicit owner direction. Do not ask for routine continuation. Ordinary Worker results inside a mandate are internal unless specifically requested.',
 
     [

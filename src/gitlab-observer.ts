@@ -1,3 +1,4 @@
+import { readReview } from './review-source.ts';
 import type { MandateObservation } from './mandate.ts';
 import type { Store } from './store.ts';
 import { gitLabHttp, gitLabReader, type GitLabRequest } from './gitlab-client.ts';
@@ -125,9 +126,10 @@ export function startStageObservation(
     | 'dueGitLabReleases'
     | 'recordGitLabRelease'
   > &
-    Partial<Pick<Store, 'mandates'>>,
+    Partial<Pick<Store, 'mandates' | 'reviewWatches'>>,
   configuredOrigin: string | undefined,
   read?: (due: DueStage, signal: AbortSignal) => Promise<StageObservation>,
+  gerritObserverOrigin?: string,
 ) {
   const origin = gitLabObservationOrigin(configuredOrigin),
     stop = new AbortController();
@@ -139,6 +141,22 @@ export function startStageObservation(
     try {
       store.superviseStages();
       await Promise.allSettled([
+        ...(store.reviewWatches?.due().slice(0, 4) ?? []).map(async (due) => {
+          try {
+            const snapshot = await readReview(
+              due.target,
+              { gitLabObserverOrigin: configuredOrigin, gerritObserverOrigin },
+              AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
+            );
+            if (!signal.aborted) store.reviewWatches!.observe(due, snapshot);
+          } catch (error) {
+            if (!signal.aborted)
+              store.reviewWatches!.failure(
+                due,
+                error instanceof Error ? error.message : '评审读取失败。',
+              );
+          }
+        }),
         ...(store.mandates?.dueWaits() ?? []).map(async (wait) => {
           const condition = wait.data.condition;
           const result = condition

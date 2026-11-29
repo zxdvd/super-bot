@@ -63,6 +63,7 @@ export type Decision = {
   criteria: string[];
   evidence: string[];
   goal?: string;
+  reviewUrl?: string;
   acceptance?: string;
   repositories?: string[];
   actions?: string[];
@@ -92,6 +93,8 @@ export function readDecision(input: unknown): Decision {
       repositories: textList(v.repositories, '仓库'),
       actions: textList(v.actions, '动作'),
     });
+  if (action === 'create_task' && v.reviewUrl !== undefined)
+    d.reviewUrl = requiredText(v.reviewUrl, '评审链接', 2000);
   if (v.failureResponse === 'diagnose' || v.failureResponse === 'correct')
     d.failureResponse = v.failureResponse;
   if (action === 'wait') {

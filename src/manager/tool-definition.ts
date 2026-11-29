@@ -68,6 +68,11 @@ export const MANAGER_TOOL = {
         ],
       },
       mandateId: { type: 'string' },
+      reviewUrl: {
+        type: 'string',
+        description:
+          'create only: exact GitLab MR or Gerrit change URL that the current owner explicitly asks to keep following. Also supply userInstruction verbatim. The host assigns later feedback to this same Task.',
+      },
       charter: {
         type: 'object',
         properties: {

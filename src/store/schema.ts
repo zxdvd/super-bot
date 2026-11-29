@@ -161,6 +161,15 @@ function migrateLedger(db: DatabaseSync, fromVersion: number): void {
       .all()
       .map((row) => row.name);
     db.exec(`
+      CREATE TABLE IF NOT EXISTS review_watches (
+        taskId TEXT PRIMARY KEY REFERENCES tasks(id), url TEXT NOT NULL, snapshot TEXT,
+        pending TEXT NOT NULL DEFAULT '{}', claimed TEXT, runId TEXT REFERENCES runs(id),
+        version INTEGER NOT NULL DEFAULT 0, generation INTEGER NOT NULL DEFAULT 0,
+        observedAt INTEGER, nextCheckAt INTEGER, needsRead INTEGER NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0,
+        error TEXT, lastDisposition TEXT);
+      CREATE INDEX IF NOT EXISTS review_due ON review_watches(nextCheckAt) WHERE nextCheckAt IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS review_target ON review_watches(url);
+      CREATE UNIQUE INDEX IF NOT EXISTS review_current_run ON review_watches(runId) WHERE runId IS NOT NULL;
       CREATE TABLE IF NOT EXISTS mandates (
         id TEXT PRIMARY KEY, botId TEXT NOT NULL REFERENCES bots(id), charter TEXT NOT NULL,
         source TEXT NOT NULL, ownerKey TEXT NOT NULL UNIQUE, state TEXT NOT NULL DEFAULT 'active',

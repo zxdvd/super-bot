@@ -40,6 +40,8 @@ import {
   NATIVE_DELIVERY_RETRY_EXHAUSTED,
   type ManagerProblem,
 } from './store/delivery.ts';
+import { parseReviewUrl, reviewUrlInText } from './review-source.ts';
+import { ReviewWatches } from './store/review-watches.ts';
 import { openLedger } from './store/schema.ts';
 import { currentLateJobSql } from './store/late-job.ts';
 import { readCommandReceipt, runCommand, writeTransaction } from './store/transactions.ts';
@@ -171,6 +173,14 @@ function workerReportPayload(
     throw new AppError('invalid-delivery-links', '只有成果报告可以提供交付物链接。');
   if (kind !== 'stage' && (report.stage !== undefined || report.evidenceRef !== undefined))
     throw new AppError('invalid-report', '阶段字段仅用于阶段报告。');
+  if (
+    report.reviewHandled !== undefined &&
+    (kind !== 'stage' ||
+      !Array.isArray(report.reviewHandled) ||
+      report.reviewHandled.some((key) => typeof key !== 'string' || !key) ||
+      new Set(report.reviewHandled).size !== report.reviewHandled.length)
+  )
+    throw new AppError('review-disposition', '请逐项提供本轮已处置的评审标识。');
   const checkpoint =
     kind === 'stage'
       ? {
@@ -195,6 +205,7 @@ function workerReportPayload(
     checks,
     evidence,
     ...checkpoint,
+    ...(report.reviewHandled ? { reviewHandled: report.reviewHandled } : {}),
     ...(requestedFiles ? { requestedFiles } : {}),
     ...(links ? { links } : {}),
     ...(primaryLink ? { primaryLink } : {}),
@@ -203,6 +214,7 @@ function workerReportPayload(
 
 export class Store {
   readonly mandates: Mandates;
+  readonly reviewWatches: ReviewWatches;
   readonly db: DatabaseSync;
   private captureFeishuDelivery?: (botId: string, resultId: string) => void;
 
@@ -212,6 +224,7 @@ export class Store {
   ) {
     this.db = openLedger(path);
     this.mandates = new Mandates(this);
+    this.reviewWatches = new ReviewWatches(this);
     freezeHistoricalDeliveries(this.db);
   }
   registerFeishuDeliveryCapture(capture: (botId: string, resultId: string) => void): () => void {
@@ -1569,6 +1582,7 @@ export class Store {
     source?: ChatSource,
     conventionOverride?: string,
     release?: { reference: string; jobName?: string; requiresJobName?: boolean },
+    reviewUrl?: string,
   ): Task {
     if (input.startPaused !== undefined && typeof input.startPaused !== 'boolean')
       throw new AppError('invalid-input', '初始暂停状态必须是布尔值。');
@@ -1576,6 +1590,7 @@ export class Store {
     if (reviewPolicy !== 'human' && reviewPolicy !== 'bot')
       throw new AppError('invalid-input', '请选择有效的验收方式。');
     const workdir = parseWorkdirRequest(input.workdir);
+    const target = reviewUrl === undefined ? null : parseReviewUrl(reviewUrl);
     const intent = {
       botId: requiredText(input.botId, 'Bot 标识', 200),
       goal: requiredText(input.goal, '任务目标'),
@@ -1586,6 +1601,7 @@ export class Store {
       ...(workdir ? { workdir } : {}),
       ...(conventionOverride === undefined ? {} : { conventionOverride }),
       ...(release ? { release } : {}),
+      ...(target ? { reviewUrl: target.url } : {}),
     };
     // Native provenance identifies the same intent even when a new tool call ID is used.
     const intentSource = source && {
@@ -1621,6 +1637,13 @@ export class Store {
       'task.create',
       { ...intent, ...(source ? { source } : {}) },
       () => {
+        if (
+          target &&
+          (!source ||
+            this.botForSession(source.sessionId)?.id !== intent.botId ||
+            !reviewUrlInText(source.text, target))
+        )
+          throw new AppError('review-scope', '创建持续跟进任务需要本人原消息中的确切评审链接。');
         const reference = release && exactMergeReference(release.reference);
         if (
           release &&
@@ -1644,6 +1667,7 @@ export class Store {
           : undefined;
         if (prior) return JSON.parse(String(prior.result)) as Task;
         const task = this.insertTask(intent, source, conventionOverride, release);
+        if (target) this.reviewWatches.attach(task.id, target.url);
         // Same transaction as Task/Input/Event/Outbox: a crash cannot leave an unclaimed intent.
         if (intentId)
           this.db
@@ -1790,9 +1814,11 @@ export class Store {
       run?.taskRevision === task.taskRevision && run.sessionId === task.sessionId
         ? this.runOutcome(run)
         : undefined;
+    const reviewFollowUp = this.reviewWatches.followUp(task.id);
     return {
       ...task,
       status,
+      ...(reviewFollowUp ? { reviewFollowUp } : {}),
       managerReviewed,
       blockingAttention,
       ...(lastRunOutcome ? { lastRunOutcome } : {}),
@@ -1958,6 +1984,7 @@ export class Store {
       stage: currentRun ? this.currentStage(task, currentRun) : null,
       stages: this.stageHistory(task),
       gitLabRelease: this.gitLabReleaseDetail(task),
+      reviewWatch: this.reviewWatches.detail(id),
       closeRequest: this.taskClose(id),
       runHeld: !!(run && this.db.prepare('SELECT 1 FROM resources WHERE runId=?').get(run.id)),
       runTurn: run ? this.runTurn(run.id) : null,
@@ -2989,6 +3016,8 @@ export class Store {
     return this.dispatchWaitForBot(taskId, String(task.botId));
   }
   private dispatchWaitForBot(taskId: string, botId: string): DispatchWait | null {
+    const shared = this.reviewWatches.workdirHolder(taskId);
+    if (shared) return { code: 'capacity', scope: 'bot', ...shared };
     const slots =
       (this.botCapacityOverride(botId) ?? DEFAULT_BOT_RUNNING_TASKS) - this.heldCapacity(botId);
     if (slots <= 0) return { code: 'capacity', scope: 'bot', holderTaskId: null, holderGoal: null };
@@ -3081,7 +3110,12 @@ export class Store {
         previous?.taskRevision === task.taskRevision && previous.bindingId === b?.id
           ? this.recoveryWorkPlan(previous.id)
           : null;
-      const next = this.allocateRun(task, b, false, expectedModel);
+      const retry =
+        previous?.state === 'cancelled' ? this.reviewWatches.deferredOwnerWork(taskId) : undefined;
+      const next = this.allocateRun(task, b, !!retry, expectedModel, retry?.instruction);
+      if (retry?.owner) this.set('run-owner-recovery:' + next.id, JSON.stringify(retry.owner));
+      if (retry?.instruction)
+        this.writeRecoveryInstruction(taskId, { ...retry.instruction, runId: next.id });
       if (work) this.set(`recovery-work:${next.id}`, JSON.stringify(work));
       return next;
     });
@@ -3109,7 +3143,9 @@ export class Store {
         .get(taskId)
     )
       throw new AppError('run-active', '这个任务的上次执行尚未收敛。');
-    const wait = transferSlot ? null : this.dispatchWaitForBot(taskId, task.botId);
+    const wait = transferSlot
+      ? this.reviewWatches.workdirHolder(taskId) && { code: 'capacity' }
+      : this.dispatchWaitForBot(taskId, task.botId);
     if (wait) throw new AppError(wait.code, '此 Bot 的执行名额已占用，请等待或核对已有执行。');
     const previous = this.latestRun(taskId);
     const previousStage =
@@ -3174,6 +3210,7 @@ export class Store {
       )
       .run(id, taskId, b.id, b.sessionId, task.taskRevision, b.generation, inputId, 'queued', now);
     this.db.prepare('INSERT INTO run_turns(runId) VALUES (?)').run(id);
+    this.reviewWatches.claim(taskId, id, !!(pending || instruction || recovering));
     if (expectedModel) this.set(`run-model-plan:${id}`, JSON.stringify(expectedModel));
     this.db.prepare('INSERT INTO resources(runId) VALUES (?)').run(id);
     this.db
@@ -3252,7 +3289,9 @@ export class Store {
     if (release) sources.push(release.plan.source);
     const { kind } = this.getRunInput(run.id);
     const reliesOnTaskSource =
-      (kind === 'dispatch' && !recovered) || (kind === 'stage' && !stage?.planSource && !release);
+      !!this.reviewWatches.targetForRun(run.id) ||
+      (kind === 'dispatch' && !recovered) ||
+      (kind === 'stage' && !stage?.planSource && !release);
     const inputs = this.db
       .prepare(`SELECT json_extract(data,'$.source') AS source FROM events
       WHERE taskId=? AND json_type(data,'$.source')='object'
@@ -3296,6 +3335,7 @@ export class Store {
   claimDispatch(id: string): boolean {
     const run = this.getRun(id);
     this.dispatchBinding(run);
+    this.reviewWatches.verifyBeforeSending(run);
     if (!this.getRunInput(id).messageId) throw new AppError('input-missing', '输入尚未生成。');
     return (
       this.db
@@ -3527,6 +3567,7 @@ export class Store {
         throw new AppError('input-unconfirmed', '尚无输入进入上下文的证据。');
       if (this.db.prepare("SELECT 1 FROM reports WHERE runId=? AND kind!='progress'").get(runId))
         throw new AppError('report-ended', '本次执行已经提交最终报告。');
+      this.reviewWatches.validateReport(run, report);
       this.db
         .prepare('INSERT INTO reports VALUES (?,?,?,?,?)')
         .run(
@@ -3618,8 +3659,9 @@ export class Store {
         });
         return {};
       }
+      const review = this.reviewWatches.settle(run, report);
       if (last.kind === 'stage') {
-        this.settleStage(run, task, report);
+        if (!review) this.settleStage(run, task, report);
         this.event('run.settled', task.id, { runId: id, kind: last.kind });
         return {};
       }
@@ -6029,6 +6071,7 @@ export class Store {
       this.db
         .prepare('UPDATE tasks SET controlMode=?,rowVersion=rowVersion+1,updatedAt=? WHERE id=?')
         .run(mode, Date.now(), id);
+      if (mode !== task.controlMode) this.reviewWatches.controlChanged(id);
       if (late) {
         // Pause and resume carry forward only this still-current plan. Takeover, close and changed intent
         // fail the identity/version checks above and cannot re-authorize it.

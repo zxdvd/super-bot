@@ -3263,3 +3263,28 @@ test('registered mandate tools bind both intake and amendments to current human 
     await f.close();
   }
 });
+
+test('native review intake binds the complete current owner instruction and exact change before allocating a Worker', async (t) => {
+  const f = fixture(t, true);
+  try {
+    const reviewUrl = 'https://review.example.org/c/client/ui/+/51';
+    const instruction = '持续跟进 ' + reviewUrl + ' 的负分，涉及改动时找我确认。';
+    const args = { action: 'create', goal: '跟进 CR', reviewUrl, userInstruction: instruction };
+    await f.native('review-owner', 1, instruction);
+    await assert.rejects(f.call('review-wrong-object', { ...args, reviewUrl: reviewUrl + '0' }), {
+      code: 'review-scope',
+    });
+    await assert.rejects(f.call('review-incomplete', { ...args, userInstruction: reviewUrl }), {
+      code: 'review-scope',
+    });
+    const created = await f.nativeCall('review-exact', args);
+    assert.equal(created.reviewWatch.url, reviewUrl);
+    assert.equal(created.reviewWatch.state, 'unread');
+    assert.equal(f.store.activeBinding(created.task.id), null);
+    assert.equal((await f.nativeCall('review-repeat', args)).task.id, created.task.id);
+    const detail = await f.call('review-detail', { action: 'detail', taskId: created.task.id });
+    assert.equal(detail.reviewWatch.url, reviewUrl);
+  } finally {
+    await f.close();
+  }
+});

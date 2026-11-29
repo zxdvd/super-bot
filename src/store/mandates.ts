@@ -1,3 +1,4 @@
+import { parseReviewUrl, reviewUrlInText } from '../review-source.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import type { Store } from '../store.ts';
@@ -126,6 +127,7 @@ export class Mandates {
       status: task.status,
       control: task.controlMode,
       lifecycle: task.lifecycle,
+      reviewWatch: this.store.reviewWatches.detail(task.id),
       rowVersion: task.rowVersion,
       stage: this.store.taskStage(task),
       criteria,
@@ -462,6 +464,26 @@ export class Mandates {
 
           reason: d.reason,
         });
+        if (d.reviewUrl) {
+          const target = parseReviewUrl(d.reviewUrl);
+          const fromOwner = [
+            JSON.parse(r.source).text,
+            ...this.ownerNotes(r.id).map((n) => n.text),
+          ].some((text) => reviewUrlInText(text, target));
+          const fromResult = accepted.some(
+            (c) =>
+              d.evidence.includes(c.result!.id) &&
+              Object.values(c.links).some((url) => {
+                try {
+                  return parseReviewUrl(url).url === target.url;
+                } catch {
+                  return false;
+                }
+              }),
+          );
+          if (!fromOwner && !fromResult)
+            return invalidMandate('评审跟踪需要本人提供的链接或所引验收成果中的同一对象。');
+        }
         objectId = this.store.insertTask(
           {
             botId: r.botId,
@@ -476,6 +498,7 @@ export class Mandates {
           undefined,
           r.id,
         ).id;
+        if (d.reviewUrl) this.store.reviewWatches.attach(objectId, d.reviewUrl);
       } else if (d.action === 'wait' || d.action === 'ask_owner') {
         if (
           open.some((i) =>
@@ -770,6 +793,7 @@ export class Mandates {
             'UPDATE mandates SET state=?,conclusion=?,revision=revision+1,rowVersion=rowVersion+1 WHERE id=?',
           )
           .run(state, conclusion, id);
+        if (state !== r.state || op === 'revise') this.store.reviewWatches.mandateChanged(id);
         this.db
           .prepare("INSERT INTO events(kind,data,createdAt) VALUES('mandate.owner',?,?)")
           .run(JSON.stringify({ id, op, source }), Date.now());

@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { gitLabObservationOrigin } from './work-stage.ts';
 
-export type GitLabReply = { code: number; data?: unknown };
+export type GitLabReply = { code: number; data?: unknown; nextPage?: string; link?: string };
 export type GitLabRequest = (
   path: string,
   signal: AbortSignal,
@@ -12,7 +12,7 @@ export type GitLabRequest = (
 const exec = promisify(execFile);
 const MAX_BODY = 1024 * 1024;
 
-async function readBody(response: Response): Promise<unknown> {
+export async function readJsonBody(response: Response, prefix = ''): Promise<unknown> {
   if (!response.body) return;
   const reader = response.body.getReader(),
     decoder = new TextDecoder();
@@ -21,7 +21,11 @@ async function readBody(response: Response): Promise<unknown> {
   try {
     while (true) {
       const { done, value } = await reader.read();
-      if (done) return JSON.parse(body + decoder.decode());
+      if (done) {
+        body += decoder.decode();
+        if (!body.startsWith(prefix)) throw new Error('响应缺少预期的 JSON 前缀。');
+        return JSON.parse(body.slice(prefix.length));
+      }
       bytes += value.byteLength;
       if (bytes > MAX_BODY) return;
       body += decoder.decode(value, { stream: true });
@@ -51,7 +55,14 @@ export function gitLabHttp(
         void response.body?.cancel().catch(() => {});
         return { code: response.status };
       }
-      return { code: response.status, data: await readBody(response).catch(() => undefined) };
+      const nextPage = response.headers.get('x-next-page'),
+        link = response.headers.get('link');
+      return {
+        code: response.status,
+        data: await readJsonBody(response).catch(() => undefined),
+        ...(nextPage !== null ? { nextPage } : {}),
+        ...(link ? { link } : {}),
+      };
     } catch {
       return { code: 0 };
     }

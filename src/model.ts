@@ -73,6 +73,7 @@ export type BotWorkSummary = {
 };
 
 export interface Task {
+  reviewFollowUp?: 'reading' | 'waiting' | 'pending' | 'unavailable';
   mandateId?: string | null;
   id: string;
   botId: string;
@@ -342,6 +343,7 @@ export type ChatDelivery = DeliveryArtifacts & {
   deliveryText?: string;
 };
 export interface WorkReport {
+  reviewHandled?: string[];
   kind: 'progress' | 'stage' | 'waiting' | 'ready' | 'blocked' | 'failed';
   summary: string;
   checks?: string;

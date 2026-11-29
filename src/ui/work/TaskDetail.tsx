@@ -224,6 +224,39 @@ export function TaskDetailHeader({
         {w.bot?.name} · 创建 {time(task.createdAt)} · 更新 {time(task.updatedAt)} ·{' '}
         {reviewLabel(task)}
       </p>
+      {detail.reviewWatch && (
+        <div className="notice">
+          <strong>
+            <a href={detail.reviewWatch.url} target="_blank" rel="noreferrer">
+              持续跟进评审 ↗
+            </a>
+          </strong>
+          <div>
+            {
+              { unread: '等待读取', open: '评审中', merged: '已合并', closed: '已关闭或放弃' }[
+                detail.reviewWatch.state
+              ]
+            }{' '}
+            · 待处理 {detail.reviewWatch.pendingCount} 项
+            {detail.reviewWatch.head && (
+              <>
+                {' '}
+                · <code>{detail.reviewWatch.head.slice(0, 12)}</code>
+              </>
+            )}
+          </div>
+          {detail.reviewWatch.observedAt && (
+            <div>最近读回 · {time(detail.reviewWatch.observedAt)}</div>
+          )}
+          {detail.reviewWatch.lastDisposition && (
+            <div>最近处置 · {detail.reviewWatch.lastDisposition}</div>
+          )}
+          {detail.reviewWatch.error && <div>读回待核对 · {detail.reviewWatch.error}</div>}
+          {detail.reviewWatch.nextCheckAt && (
+            <div>下次检查 · {time(detail.reviewWatch.nextCheckAt)}</div>
+          )}
+        </div>
+      )}
       {detail.mandate && (
         <div className="notice">
           <strong>项目委托 · {detail.mandate.goal}</strong>
