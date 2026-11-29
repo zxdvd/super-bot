@@ -73,6 +73,7 @@ export type BotWorkSummary = {
 };
 
 export interface Task {
+  mandateId?: string | null;
   id: string;
   botId: string;
   goal: string;
@@ -201,6 +202,7 @@ export interface ManagerEvent {
   createdAt: number;
 }
 export interface NotificationReceiptStart {
+  origin?: string;
   sessionId: string;
   managerId: string;
   seq: number;

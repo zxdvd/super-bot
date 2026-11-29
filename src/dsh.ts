@@ -3431,6 +3431,11 @@ export class DshExecution {
       closeRequest: this.store.taskClose(taskId),
     };
   }
+  async reconcileRequestedClose(taskId: string) {
+    const run = this.store.latestRun(taskId);
+    if (run?.state === 'cancelling' && !this.finishing.has(run.id)) this.sendStop(run.id);
+    await this.advanceClose(taskId, false, true);
+  }
   private advanceClose(
     taskId: string,
     notify: boolean,

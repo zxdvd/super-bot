@@ -224,6 +224,26 @@ export function TaskDetailHeader({
         {w.bot?.name} · 创建 {time(task.createdAt)} · 更新 {time(task.updatedAt)} ·{' '}
         {reviewLabel(task)}
       </p>
+      {detail.mandate && (
+        <div className="notice">
+          <strong>项目委托 · {detail.mandate.goal}</strong>
+          <div>
+            {
+              { active: '进行中', paused: '已暂停', closed: '已关闭', completed: '已完成' }[
+                detail.mandate.state
+              ]
+            }{' '}
+            · {detail.mandate.progress}
+          </div>
+          {detail.mandate.next && <div>下一步 · {detail.mandate.next}</div>}
+          {detail.mandate.condition && (
+            <div>
+              等待 {detail.mandate.condition.project} #{detail.mandate.condition.number}
+            </div>
+          )}
+          {detail.mandate.checkAt && <div>下次检查 · {time(detail.mandate.checkAt)}</div>}
+        </div>
+      )}
       {detail.closeRequest && (
         <p className="notice" role="status">
           {detail.closeRequest.blocker

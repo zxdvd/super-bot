@@ -160,6 +160,25 @@ function migrateLedger(db: DatabaseSync, fromVersion: number): void {
       .prepare('PRAGMA table_info(tasks)')
       .all()
       .map((row) => row.name);
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS mandates (
+        id TEXT PRIMARY KEY, botId TEXT NOT NULL REFERENCES bots(id), charter TEXT NOT NULL,
+        source TEXT NOT NULL, ownerKey TEXT NOT NULL UNIQUE, state TEXT NOT NULL DEFAULT 'active',
+        revision INTEGER NOT NULL DEFAULT 1, rowVersion INTEGER NOT NULL DEFAULT 1, conclusion TEXT);
+      CREATE TABLE IF NOT EXISTS mandate_decisions (
+        factId TEXT PRIMARY KEY REFERENCES outbox(id), mandateId TEXT NOT NULL REFERENCES mandates(id),
+        revision INTEGER NOT NULL, decision TEXT NOT NULL, objectId TEXT, createdAt INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS mandate_items (
+        id TEXT PRIMARY KEY, mandateId TEXT NOT NULL REFERENCES mandates(id), kind TEXT NOT NULL,
+        state TEXT NOT NULL, planVersion INTEGER NOT NULL DEFAULT 1, data TEXT NOT NULL,
+        observation TEXT, nextCheckAt INTEGER, failures INTEGER NOT NULL DEFAULT 0);
+      CREATE INDEX IF NOT EXISTS mandate_due ON mandate_items(nextCheckAt) WHERE state='open' AND kind='wait';
+    `);
+    if (!taskColumns.includes('mandateId'))
+      db.exec('ALTER TABLE tasks ADD COLUMN mandateId TEXT REFERENCES mandates(id);');
+    db.exec(
+      'CREATE INDEX IF NOT EXISTS tasks_mandate ON tasks(mandateId) WHERE mandateId IS NOT NULL;',
+    );
     if (!taskColumns.includes('botConfigRevision')) {
       db.exec(`ALTER TABLE tasks ADD COLUMN botConfigRevision INTEGER NOT NULL DEFAULT 1;
         UPDATE tasks SET botConfigRevision=(SELECT configRevision FROM bots WHERE bots.id=tasks.botId);`);

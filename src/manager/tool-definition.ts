@@ -36,6 +36,10 @@ export const MANAGER_TOOL = {
       action: {
         type: 'string',
         enum: [
+          'mandate-create',
+          'mandate-list',
+          'mandate-detail',
+          'mandate-control',
           'list',
           'detail',
           'model-preview',
@@ -63,6 +67,29 @@ export const MANAGER_TOOL = {
           ...OWNER_WORK_ACTIONS,
         ],
       },
+      mandateId: { type: 'string' },
+      charter: {
+        type: 'object',
+        properties: {
+          goal: { type: 'string' },
+          criteria: { type: 'array', items: { type: 'string' } },
+          repositories: { type: 'array', items: { type: 'string' } },
+          actions: {
+            type: 'array',
+            items: { type: 'string', enum: ['read', 'edit', 'test', 'open-review'] },
+          },
+          boundaries: { type: 'string' },
+          humanReview: { type: 'boolean' },
+          deliverEach: { type: 'boolean' },
+        },
+        required: ['goal', 'criteria', 'repositories', 'actions', 'boundaries'],
+        additionalProperties: false,
+      },
+      operation: {
+        type: 'string',
+        enum: ['append', 'revise', 'pause', 'resume', 'close', 'answer', 'accept', 'revoke'],
+      },
+      itemId: { type: 'string' },
       reviewPolicy: {
         type: 'string',
         enum: ['bot', 'human'],

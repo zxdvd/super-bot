@@ -53,6 +53,7 @@ import {
 export const name = 'super-bot';
 const previewExtensions = new Set(['.md', '.diff', '.patch', '.json', '.jsonl', '.txt']);
 export const inject = [
+  'llm',
   'connection',
   'sessionController',
   'workspaceRegistry',
@@ -521,6 +522,19 @@ export async function apply(
         };
       if (endpoint === 'task.inbox')
         return { ok: true, value: store.taskInbox(requiredText(payload.botId, 'Bot 标识', 200)) };
+      if (endpoint === 'mandate.list' || endpoint === 'mandate.detail') {
+        const botId = requiredText(payload.botId, 'Bot 标识', 200);
+        store.getBot(botId);
+        if (payload.sessionId && store.botForSession(String(payload.sessionId))?.id !== botId)
+          throw new AppError('scope', '当前会话不能查看此委托。');
+        return {
+          ok: true,
+          value:
+            endpoint === 'mandate.list'
+              ? store.mandates.list(botId)
+              : store.mandates.detail(botId, requiredText(payload.id, '委托编号', 200)),
+        };
+      }
       if (endpoint === 'task.list')
         return {
           ok: true,
@@ -541,6 +555,9 @@ export async function apply(
         taskInScope(payload);
         const detail = {
           ...snapshot,
+          ...(task.mandateId
+            ? { mandate: store.mandates.summary(task.botId, task.mandateId) }
+            : {}),
           recovery,
           model,
           childWaits,

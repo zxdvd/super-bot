@@ -1,3 +1,4 @@
+import type { MandateObservation } from './mandate.ts';
 import type { Store } from './store.ts';
 import { gitLabHttp, gitLabReader, type GitLabRequest } from './gitlab-client.ts';
 import { discoverRelease, releaseJobPath, releaseReadback } from './gitlab-release.ts';
@@ -15,7 +16,8 @@ async function observeStatus(
   condition: StageCondition,
   signal: AbortSignal,
   read: GitLabRequest,
-): Promise<StageObservation> {
+  withCommit = false,
+): Promise<MandateObservation> {
   const project = encodeURIComponent(condition.project);
   const type = condition.kind === 'gitlab-merge' ? 'merge_requests' : 'pipelines';
   const path = `/api/v4/projects/${project}/${type}/${condition.number}`;
@@ -69,6 +71,10 @@ async function observeStatus(
   const url = condition.project.includes('/')
     ? `${condition.sourceOrigin}/${condition.project}/-/${type}/${condition.number}`
     : undefined;
+  const returnedUrl = (data as { web_url?: string }).web_url;
+  if (withCommit && url && returnedUrl && returnedUrl !== url)
+    return unavailable('GitLab 回执与原项目或对象链接不匹配。');
+  const commit = withCommit ? commitFromObject(data, isMerge) : undefined;
   const detail =
     stateLabel === 'manual'
       ? 'GitLab 流水线处于 manual，等待拥有权限的人处理原生步骤。'
@@ -81,10 +87,17 @@ async function observeStatus(
   return {
     state,
     stateLabel,
+    ...(commit ? { commit } : {}),
     ...(url ? { url } : {}),
     ...(releaseMergeOpen ? { releaseMergeOpen: true } : {}),
     detail,
   };
+}
+
+function commitFromObject(data: unknown, isMerge: boolean): string | undefined {
+  const item = data as { merge_commit_sha?: string; squash_commit_sha?: string; sha?: string };
+  const sha = isMerge ? (item.merge_commit_sha ?? item.squash_commit_sha) : item.sha;
+  return typeof sha === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(sha) ? sha : undefined;
 }
 
 export async function observeGitLabStage(
@@ -93,11 +106,12 @@ export async function observeGitLabStage(
   signal: AbortSignal,
   token?: string,
   request: typeof fetch = fetch,
-): Promise<StageObservation> {
+  withCommit = false,
+): Promise<MandateObservation> {
   if (origin !== condition.sourceOrigin || gitLabObservationOrigin(origin) !== origin) {
     return unavailable('指定对象的 GitLab 来源与本端配置不一致。');
   }
-  return observeStatus(condition, signal, gitLabHttp(origin, token, request));
+  return observeStatus(condition, signal, gitLabHttp(origin, token, request), withCommit);
 }
 
 /** One bounded reader per host. Durable dates and decisions live in the ledger. */
@@ -110,7 +124,8 @@ export function startStageObservation(
     | 'gitLabReleaseForStage'
     | 'dueGitLabReleases'
     | 'recordGitLabRelease'
-  >,
+  > &
+    Partial<Pick<Store, 'mandates'>>,
   configuredOrigin: string | undefined,
   read?: (due: DueStage, signal: AbortSignal) => Promise<StageObservation>,
 ) {
@@ -124,6 +139,18 @@ export function startStageObservation(
     try {
       store.superviseStages();
       await Promise.allSettled([
+        ...(store.mandates?.dueWaits() ?? []).map(async (wait) => {
+          const condition = wait.data.condition;
+          const result = condition
+            ? await observeStatus(
+                condition,
+                signal,
+                await gitLabReader(condition.sourceOrigin, configuredOrigin, signal),
+                true,
+              )
+            : { state: 'satisfied' as const, detail: '约定复查时间已到。' };
+          if (!signal.aborted) store.mandates!.observe(wait, result);
+        }),
         ...store.dueStages(4).map(async (due) => {
           let result: StageObservation;
           if (read)

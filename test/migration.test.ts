@@ -46,6 +46,7 @@ function assertUpgraded(file: string) {
   const store = new Store(file);
   try {
     assert.equal(store.db.prepare('PRAGMA user_version').get()?.user_version, version);
+    assert.equal(store.getTask('task').mandateId, null);
     assert.equal(store.getTask('task').goal, 'Existing goal');
     assert.equal(store.getBot('bot').name, 'Old Bot');
     assert.equal(store.getTask('task').botConfigRevision, 1);
@@ -190,5 +191,45 @@ test('process loss during an uncommitted migration cannot expose half-upgraded s
   } finally {
     child?.kill('SIGKILL');
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a schema 15 Task keeps its exact ID, receipts, directory and human-review policy after acquiring nullable mandate ownership', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'super-bot-v15-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'ledger.sqlite'),
+    old = new Store(file);
+  const bot = old.createBot('bot', { name: 'existing', instructions: '开发' });
+  const request = {
+    botId: bot.id,
+    goal: '原任务',
+    scope: 'A',
+    acceptance: '测试',
+    reviewPolicy: 'human' as const,
+    workdir: { mode: 'existing' as const, path: dir },
+  };
+  const prior = old.createTask('old-request', request);
+  old.close();
+  const db = new DatabaseSync(file);
+  db.exec('DROP INDEX IF EXISTS tasks_mandate; DROP INDEX IF EXISTS mandate_tasks;');
+  for (const index of db
+    .prepare(
+      "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='tasks' AND sql LIKE '%mandateId%'",
+    )
+    .all())
+    db.exec('DROP INDEX ' + index.name);
+  db.exec(
+    'ALTER TABLE tasks DROP COLUMN mandateId; DROP TABLE mandate_decisions; DROP TABLE mandate_items; DROP TABLE mandates; PRAGMA user_version=15',
+  );
+  db.close();
+  const migrated = new Store(file);
+  try {
+    assert.equal(migrated.getTask(prior.id).mandateId, null);
+    assert.equal(migrated.createTask('old-request', request).id, prior.id);
+    assert.deepEqual(migrated.getTask(prior.id).workdirRequest, prior.workdirRequest);
+    assert.equal(migrated.getTask(prior.id).reviewPolicy, 'human');
+    assert.equal(migrated.db.prepare('PRAGMA integrity_check').get()?.integrity_check, 'ok');
+  } finally {
+    migrated.close();
   }
 });

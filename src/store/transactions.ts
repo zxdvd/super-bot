@@ -5,13 +5,14 @@ import { AppError, requiredText } from '../model.ts';
 type StoredReceipt = { hash: string; result: string };
 
 export function writeTransaction<T>(db: DatabaseSync, write: () => T): T {
-  db.exec('BEGIN IMMEDIATE');
+  const nested = db.isTransaction;
+  db.exec(nested ? 'SAVEPOINT super_bot_command' : 'BEGIN IMMEDIATE');
   try {
     const result = write();
-    db.exec('COMMIT');
+    db.exec(nested ? 'RELEASE super_bot_command' : 'COMMIT');
     return result;
   } catch (error) {
-    db.exec('ROLLBACK');
+    db.exec(nested ? 'ROLLBACK TO super_bot_command; RELEASE super_bot_command' : 'ROLLBACK');
     throw error;
   }
 }

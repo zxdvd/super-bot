@@ -1,3 +1,4 @@
+import { fixtureCharter, fixtureDecision } from './mandate-host-fixture.ts';
 /** Deterministic adapter inside the real, isolated DSH host. Never shipped in lib/. */
 import type { Context } from '@deepseek-ai/cordis';
 import {
@@ -242,6 +243,18 @@ class ProbeAdapter extends LlmAdapter {
         ...new Set(JSON.stringify(options.messages).match(/SB_MATERIAL_[A-Z0-9_]+/g) ?? []),
       ],
     });
+    if (options.system?.startsWith('Evaluate one current project mandate')) {
+      const { state } = JSON.parse(messageText(options.messages[0]!));
+      yield* probeText(JSON.stringify(fixtureDecision(state)));
+      return;
+    }
+    if (options.system?.startsWith('Review one mandate child')) {
+      const { result, files } = JSON.parse(messageText(options.messages[0]!));
+      assert.equal(files.length, 1);
+      assert.ok(files[0].text.includes(result.checks));
+      yield* probeText(JSON.stringify({ verdict: 'accept', note: result.checks }));
+      return;
+    }
     if (options.purpose === 'compaction') {
       const text =
         'Synthetic checkpoint: earlier local work completed and no external action was requested.';
@@ -300,6 +313,29 @@ class ProbeAdapter extends LlmAdapter {
       const lateAppend =
         trigger?.source?.kind === 'user' ? text.match(/^LATE_JOB_APPEND ([a-f0-9-]{36}) /) : null;
       const later = trigger ? options.messages.slice(options.messages.indexOf(trigger) + 1) : [];
+      if (text.startsWith('MANDATE_COMMISSION ')) {
+        if (!later.some((m) => m.role === 'tool'))
+          yield* probeTool('super_bot_manage', {
+            action: 'mandate-create',
+            charter: fixtureCharter(JSON.parse(text.slice(19))),
+          });
+        else yield* probeText('已记录委托。');
+        return;
+      }
+      if (
+        trigger?.source?.kind === 'super-bot-manager' &&
+        trigger.source.eventId.startsWith('manager-event:mandate-message:')
+      ) {
+        const reason = text.split('Important task event: ')[1]!.split('\nTask:')[0]!;
+        const origin = text.match(/host origin (https?:\/\/[^ ]+?)\. Do not/)?.[1];
+        yield* probeText(
+          reason.replace(
+            /(\/#super-bot-task=[a-f0-9-]+&resultId=[a-f0-9-]+)/g,
+            '[打开成果](' + origin + '$1)',
+          ),
+        );
+        return;
+      }
       if (text === 'LATE_JOB_MANAGER_HOLD' && options.sessionId) {
         await new Promise<void>((release) =>
           this.stalled.set(options.sessionId!, { release, signal: options.signal }),
@@ -1343,13 +1379,36 @@ class ProbeAdapter extends LlmAdapter {
       }
       // The dispatch line may carry a note after the path, e.g. "(private task directory). Work only inside it…".
       const cwd = context.match(
-        /^Working directory: (.+?)(?: \([^)]*\)|\. Work only inside it;|$)/m,
+        /^Working directory: (.+?)(?: \([^)]*\)|\. Work only inside |$)/m,
       )?.[1];
       assert.ok(cwd);
       const later = options.messages.slice(options.messages.indexOf(workInput) + 1);
       const calls = later.flatMap((m) =>
         m.content.filter((b) => b.type === 'tool-call').map((b) => b.name),
       );
+      if (goal.startsWith('MANDATE_STEP_')) {
+        const step = goal.slice('MANDATE_STEP_'.length);
+        const sha = context.match(/"commit":"([0-9a-f]{40})"/)?.[1] ?? '';
+        if (step === 'VERIFY') assert.ok(sha, 'merged revision in Worker input');
+        const file = join(cwd, step + '.txt');
+        if (!calls.includes('bash'))
+          yield* probeTool('bash', {
+            description: '执行本地验收夹具 ' + step,
+            command: 'node fixture.cjs ' + step + ' ' + sha,
+          });
+        else if (!calls.includes('super_bot_report')) {
+          const checks = readFileSync(file, 'utf8').trim();
+          const links = step === 'MR' ? { mr: checks.split(' ').at(-1) } : undefined;
+          yield* probeTool('super_bot_report', {
+            kind: 'ready',
+            summary: '执行记录 ' + step,
+            checks,
+            files: [file],
+            ...(links ? { links } : {}),
+          });
+        } else yield* probeText('本轮结束。');
+        return;
+      }
       if (goal === rosterGoal) {
         const file = join(cwd, 'roster.txt');
         const original = !previous.length;

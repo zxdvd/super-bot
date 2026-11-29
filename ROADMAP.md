@@ -25,4 +25,4 @@
 
 权威方案见 [聊天主流程](specs/changes/2026-11-super-bot-mvp/06-chat-first.md)，实施与证据维护在 [任务清单](specs/changes/2026-11-super-bot-mvp/tasks.md)。
 
-下一轮待开发的[项目委托规格](specs/changes/2026-11-project-mandates/README.md)覆盖一项委托跨多个 Task、按已验证结果选择下一步，以及外部条件满足后的接续。[验收场景](specs/changes/2026-11-project-mandates/tasks.md)包含两种结果分支和跨宿主重启的完整案例。
+项目委托已进入一周试用。一个委托可以跨多个 Task，根据已验收结果决定后续工作，在原 MR 或流水线满足条件后自动接续。观察重点是哪些步骤仍要本人催促，以及哪些决定应该找本人。跨项目排序等试用反馈后再定。[规格](specs/changes/2026-11-project-mandates/README.md) · [验收记录](specs/changes/2026-11-project-mandates/evidence.md)

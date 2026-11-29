@@ -1,3 +1,4 @@
+import schemaVersion from '../schema-version.json' with { type: 'json' };
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -593,7 +594,7 @@ test('schema 14 migrates and keeps globally single formal claim through lost rec
   assert.equal(before.state, 'claim-pending');
   store.close();
   const migrated = new DatabaseSync(path, { readOnly: true });
-  assert.equal(migrated.prepare('PRAGMA user_version').get()?.user_version, 15);
+  assert.equal(migrated.prepare('PRAGMA user_version').get()?.user_version, schemaVersion);
   migrated.close();
   store = new Store(path);
   t.after(() => store.close());

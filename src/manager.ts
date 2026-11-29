@@ -1,3 +1,6 @@
+import { planMandate, reviewMandateChild } from './manager/mandate-planner.ts';
+import { readCharter } from './mandate.ts';
+import type { MandateFact } from './store/mandates.ts';
 /** Persistent manager sessions use the same ledger commands as the dashboard. */
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
@@ -72,6 +75,7 @@ import {
 import {
   parseWorkdirRequest,
   workdirPolicy,
+  resolveWorkdir,
   workdirSummary,
   type WorkdirPolicy,
 } from './workdir.ts';
@@ -359,8 +363,28 @@ export class Managers {
     this.execution.resumeUnsentDispatches?.();
     return dispose;
   }
+  private invalidMandateEvidence(error: unknown): error is AppError {
+    return (
+      error instanceof AppError &&
+      [
+        'evidence-changed',
+        'invalid-evidence',
+        'evidence-unavailable',
+        'evidence-size',
+        'path-outside',
+        'result-stale',
+      ].includes(error.code)
+    );
+  }
+  private checkMandateSources(botId: string, id: string) {
+    for (const source of this.store.mandates.sources(botId, id)) {
+      if (!this.feishuInputs.hasCurrentSource(source, botId))
+        throw new AppError('mandate-source', '委托的原群或本人绑定已改变，请核对原授权。');
+    }
+  }
   checkStageSources(taskId: string): void {
     const task = this.store.getTask(taskId);
+    if (task.mandateId) this.checkMandateSources(task.botId, task.mandateId);
     if (task.stageState !== 'ready') return;
     const stage = this.store.taskStage(task);
     if (stage?.state !== 'ready') return;
@@ -1141,6 +1165,8 @@ export class Managers {
     const checkAction = () => {
       this.deliveryAccess(agent.id, data);
       const notice = this.notificationTurns.get(agent.id);
+      if (notice?.eventId.startsWith('manager-event:mandate-message:'))
+        throw new AppError('mandate-scope', '本轮只交付已登记的委托结果。');
       const stageNotice = notice && this.store.managerEvent(notice.eventId);
       if (
         stageNotice?.taskId &&
@@ -1185,6 +1211,68 @@ export class Managers {
       checkAction();
     };
     const requestId = `manager:${manager.id}:${exec.callId}`;
+    if (data.action === 'mandate-list') return { mandates: this.store.mandates.list(bot.id) };
+    if (data.action === 'mandate-detail')
+      return this.store.mandates.detail(bot.id, requiredText(data.mandateId, '委托编号'));
+    if (data.action === 'mandate-create' || data.action === 'mandate-control') {
+      const turn = this.ownerTurn(agent, authorize);
+      const source = chatSource(turn.owner);
+      if (data.action === 'mandate-create' || data.operation === 'revise') {
+        const charter = readCharter(data.charter);
+        charter.repositories = await Promise.all(
+          charter.repositories.map(async (path) =>
+            realpath(await resolveWorkdir(path, this.policy)),
+          ),
+        );
+        turn.check();
+        if (data.action === 'mandate-create')
+          return this.store.mandates.create(bot.id, source, charter);
+        data.charter = charter;
+      }
+      if (data.userInstruction !== source.text.trim())
+        throw new AppError('human-message-required', '需要本人当前完整指示。');
+      const id = requiredText(data.mandateId, '委托编号');
+      if (data.operation === 'accept') {
+        const snapshot = this.store.mandates.detail(bot.id, id);
+        for (const child of snapshot.children) {
+          if (child.result && snapshot.conclusion?.evidence.includes(child.result.id)) {
+            try {
+              await this.execution.verifyResult(child.id, child.result.id);
+            } catch (error) {
+              if (this.invalidMandateEvidence(error))
+                this.store.mandates.invalidateResult(
+                  bot.id,
+                  id,
+                  snapshot.rowVersion,
+                  child.result.id,
+                  error.message,
+                );
+              throw error;
+            }
+          }
+        }
+        turn.check();
+      }
+      const result = this.store.mandates.control(
+        bot.id,
+        requiredText(data.mandateId, '委托编号'),
+        Number(data.expectedRowVersion),
+        source,
+        {
+          operation: data.operation,
+          ...(data.itemId ? { itemId: data.itemId } : {}),
+          ...(data.charter ? { charter: data.charter } : {}),
+        },
+      );
+      if (['revise', 'revoke', 'close'].includes(String(data.operation))) {
+        for (const child of this.store.mandates.detail(bot.id, id).children) {
+          if (this.store.taskClose(child.id))
+            await this.execution.reconcileRequestedClose(child.id);
+        }
+      }
+      if (data.operation === 'resume') this.execution.resumeUnsentDispatches();
+      return result;
+    }
     if (data.action === 'list')
       return this.store.listTasks({
         botId: bot.id,
@@ -2055,6 +2143,13 @@ export class Managers {
       return this.runPrepared(requestId, task, agent, authorize);
     }
     if (data.action === 'deliver') {
+      if (
+        task.mandateId &&
+        task.lifecycle === 'completed' &&
+        !this.store.mandates.deliverEach(task) &&
+        !this.currentOwner(agent.id)
+      )
+        return { internalResult: true, message: '中间成果已归入项目委托。' };
       const resultId = requiredText(data.resultId, '成果标识', 200),
         text = requiredText(data.text, '交付说明', 4000);
       const detail = this.store.taskDetail(task.id);
@@ -2201,7 +2296,18 @@ export class Managers {
         requested,
         { reviewSessionId: agent.id, reviewCallId: exec.rootCallId ?? exec.callId },
       );
-      return { task: result, humanAcceptanceRequired: requiresHumanAcceptance(result) };
+      return {
+        task: result,
+        humanAcceptanceRequired: requiresHumanAcceptance(result),
+        ...(result.mandateId &&
+        result.lifecycle === 'completed' &&
+        !this.store.mandates.deliverEach(result)
+          ? {
+              internalResult: true,
+              next: 'End without a visible handoff; the project mandate will evaluate this result.',
+            }
+          : {}),
+      };
     }
     throw new AppError('unknown-action', '不支持的管理操作。');
   }
@@ -2760,6 +2866,25 @@ export class Managers {
             continue;
           }
         }
+        if (
+          notification.id.startsWith('manager-event:mandate-message:') &&
+          notification.id.includes(':final:')
+        ) {
+          const refs = payload.mandateResults as { taskId: string; resultId: string }[] | undefined;
+          const deliveryOrigin = payload.notificationReceiptStart?.origin ?? origin;
+          const blocks = final.data.message.content.flatMap((b) =>
+            b.type === 'text' ? [b.text] : [],
+          );
+          if (
+            !refs?.length ||
+            !refs.every(({ taskId, resultId }) =>
+              hasDeliveryLink(blocks, deliveryOrigin, resultId, taskId, 0, false),
+            )
+          ) {
+            this.store.managerEventUnknown(notification.id);
+            continue;
+          }
+        }
         const end = ends.get(final.data.turn)!;
         this.store.managerNotificationDelivered(notification.id, session.id, {
           turn: final.data.turn,
@@ -2768,6 +2893,16 @@ export class Managers {
           endSeq: end.seq,
         });
       } else if (!payload.deliveryOnly) {
+        if (
+          notification.id.startsWith('manager-event:mandate-message:') &&
+          input &&
+          inputEnd?.data.reason.kind === 'completed' &&
+          inputEnd.seq > input.seq &&
+          (visible.get(input.turn) ?? -1) <= input.seq
+        ) {
+          this.store.retryMissingMandateNotice(notification.id, input.messageId, inputEnd.seq);
+          continue;
+        }
         if (!live || input) this.store.managerEventUnknown(notification.id);
       } else if (nativeAttempt) {
         const end = ends.get(nativeAttempt.turn);
@@ -3463,6 +3598,12 @@ export class Managers {
   }
   private nextManagerEvent(botId: string): ManagerEvent | undefined {
     return this.store.nextManagerEvent(botId, (event) => {
+      if (
+        event.taskId &&
+        /^manager-event:(created|capacity|stage-ready|rework):/.test(event.id) &&
+        !this.store.mandates.dispatchable(this.store.getTask(event.taskId))
+      )
+        return false;
       const late = this.lateJobNotice(event);
       if (late?.state === 'ready' && this.store.lateJobTarget(late.runId))
         return this.store.lateJobCanDispatch(late.runId);
@@ -3575,6 +3716,155 @@ export class Managers {
   }
   private endedInputs = new Map<string, string>();
   private wakeTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private async reviewChild(event: ManagerEvent, agent: Agent, manager: ManagerBinding) {
+    try {
+      const { task, result, binding } = this.store.taskDetail(event.taskId!);
+      if (!task.mandateId || !result || !binding) return;
+      const route = selectedModel(this.ctx, agent) ?? agent.model?.current?.();
+      if (!route) throw Error('等待管理模型。');
+      if (
+        this.store.managerWakeCount(task.botId, Date.now() - 3600000) >=
+        runtimeLimits(this.options).managerWakesPerHour
+      ) {
+        this.store.deferManagerEvent(
+          event.id,
+          '等待管理唤醒名额。',
+          this.store.managerWakeAvailableAt(task.botId),
+        );
+        return;
+      }
+      const signal = AbortSignal.any([
+        this.mandateStop.signal,
+        AbortSignal.timeout(runtimeLimits(this.options).managerTurnMinutes * 60000),
+      ]);
+      this.store.note('manager.wake', task.id, { botId: task.botId, eventId: event.id });
+      let judgment: { verdict: 'accept' | 'human' | 'rework'; note: string };
+      try {
+        const files = await previewEvidence(binding.cwd, result.evidence);
+        judgment = files.some((f) => f.truncated)
+          ? { verdict: 'human', note: '成果超过全文预览范围，请核对关联文件。' }
+          : await reviewMandateChild(
+              this.ctx,
+              agent,
+              route,
+              { goal: task.goal, acceptance: task.acceptance, result, files },
+              signal,
+            );
+        if (judgment.verdict === 'accept') await this.execution.verifyResult(task.id, result.id);
+      } catch (error) {
+        if (
+          !(error instanceof AppError) ||
+          ![
+            'evidence-changed',
+            'evidence-unavailable',
+            'invalid-evidence',
+            'evidence-size',
+            'path-outside',
+          ].includes(error.code)
+        )
+          throw error;
+        judgment = { verdict: 'human', note: error.message };
+      }
+      signal.throwIfAborted();
+      this.authority(agent.id, manager.id);
+      this.store.mandates.canDispatch(task);
+      this.store.managerReview(
+        'mandate-review:' + result.id,
+        task.botId,
+        task.id,
+        task.rowVersion,
+        result.id,
+        judgment.verdict,
+        judgment.note,
+      );
+      this.store.settleManagerEvent(event.id);
+    } catch (error) {
+      if (!this.closed)
+        this.store.deferManagerEvent(
+          event.id,
+          error instanceof Error ? error.message : '验收待重试。',
+          Date.now() + 30000,
+        );
+    }
+  }
+  private mandateStop = new AbortController();
+  private async evaluateMandate(fact: MandateFact, manager: ManagerBinding) {
+    const ledger = this.store.mandates;
+    const now = Date.now();
+    let snapshotVersion: number | undefined;
+    try {
+      const available = this.store.managerWakeAvailableAt(fact.botId);
+      if (
+        this.store.managerWakeCount(fact.botId, now - 3600000) >=
+        runtimeLimits(this.options).managerWakesPerHour
+      ) {
+        ledger.retry(fact.id, '等待管理唤醒名额。', available);
+        return;
+      }
+      const resolved = await this.ctx.sessionController.resolveAgent(SessionId(manager.sessionId!));
+      if ('error' in resolved) throw Error('管理会话暂不可用。');
+      const agent = resolved.agent,
+        route = selectedModel(this.ctx, agent) ?? agent.model?.current?.();
+      if (!route) throw Error('等待可用的管理模型。');
+      this.checkMandateSources(fact.botId, fact.mandateId);
+      const snapshot = ledger.detail(fact.botId, fact.mandateId);
+      snapshotVersion = snapshot.rowVersion;
+      this.store.note('manager.wake', null, { botId: fact.botId, eventId: fact.id });
+      const signal = AbortSignal.any([
+        this.mandateStop.signal,
+        AbortSignal.timeout(runtimeLimits(this.options).managerTurnMinutes * 60000),
+      ]);
+      const d = await planMandate(
+        this.ctx,
+        agent,
+        route,
+        snapshot,
+        ledger.ownerNotes(fact.mandateId),
+        fact.cause,
+        signal,
+      );
+      for (const child of snapshot.children) {
+        if (child.result && d.evidence.includes(child.result.id)) {
+          try {
+            await this.execution.verifyResult(child.id, child.result.id);
+          } catch (error) {
+            if (this.invalidMandateEvidence(error)) {
+              ledger.invalidateResult(
+                fact.botId,
+                fact.mandateId,
+                snapshot.rowVersion,
+                child.result.id,
+                error.message,
+              );
+              return;
+            }
+            throw error;
+          }
+        }
+      }
+      signal.throwIfAborted();
+      this.authority(agent.id, manager.id);
+      this.checkMandateSources(fact.botId, fact.mandateId);
+      ledger.decide(fact, snapshot.rowVersion, d);
+    } catch (error) {
+      if (
+        !this.closed &&
+        snapshotVersion !== undefined &&
+        fact.attempts >= 2 &&
+        ((error instanceof AppError && error.code === 'mandate-invalid') ||
+          error instanceof SyntaxError)
+      ) {
+        ledger.reportInvalidPlan(fact, snapshotVersion, error.message);
+        return;
+      }
+      if (!this.closed)
+        ledger.retry(
+          fact.id,
+          error instanceof Error ? error.message : '评估暂不可用。',
+          Date.now() + Math.min(900000, 30000 * 2 ** Math.min(fact.attempts, 5)),
+        );
+    }
+  }
   private monitorWake(botId: string, eventId: string, agent: Agent, message: UserMessage): void {
     let timedOut = false;
     const timeout = setTimeout(
@@ -3643,6 +3933,15 @@ export class Managers {
             this.waking.has(bot.id)
           )
             continue;
+          for (const id of this.store.mandates.closingChildren(bot.id)) {
+            const run = this.store.latestRun(id);
+            if (run && run.finishedAt === null) continue;
+            const task = this.store.getTask(id);
+            if (!this.store.taskClose(id))
+              this.store.requestTaskClose('mandate-retire:' + id, id, task.rowVersion);
+            if (!this.store.taskClose(id)?.blocker)
+              await this.execution.reconcileRequestedClose(id);
+          }
           if (await this.dispatchSavedContinuation(bot.id, manager)) continue;
           const recover = this.store.claimManagerReconciliation(bot.id);
           if (recover.length) {
@@ -3652,7 +3951,16 @@ export class Managers {
             this.authority(manager.sessionId, manager.id);
           }
           let event = this.nextManagerEvent(bot.id);
-          if (!event) continue;
+          if (!event) {
+            const fact = this.store.mandates.pending(bot.id);
+            if (fact && this.waking.size < runtimeLimits(this.options).managerConcurrentWakes) {
+              const work = this.evaluateMandate(fact, manager).finally(() =>
+                this.waking.delete(bot.id),
+              );
+              this.waking.set(bot.id, work);
+            }
+            continue;
+          }
           const proposed = JSON.parse(event.payload);
           if (
             proposed.nativeDelivery &&
@@ -3719,6 +4027,54 @@ export class Managers {
               Date.now() + 30000,
             );
             continue;
+          }
+          if (event.taskId && event.id.startsWith('manager-event:settled:')) {
+            const child = this.store.getTask(event.taskId);
+            if (
+              child.mandateId &&
+              child.lifecycle === 'review' &&
+              child.controlMode === 'auto' &&
+              !this.store.mandates.deliverEach(child) &&
+              !child.managerReviewed
+            ) {
+              const review = this.reviewChild(event, agent, manager).finally(() =>
+                this.waking.delete(bot.id),
+              );
+              this.waking.set(bot.id, review);
+              continue;
+            }
+          }
+          if (
+            event.taskId &&
+            (event.id.startsWith('manager-event:created:') ||
+              event.id.startsWith('manager-event:capacity:'))
+          ) {
+            const child = this.store.getTask(event.taskId);
+            if (child.mandateId) {
+              if (
+                child.lifecycle !== 'open' ||
+                child.status === 'running' ||
+                child.controlMode !== 'auto'
+              ) {
+                this.store.settleManagerEvent(event.id);
+                continue;
+              }
+              this.store.mandates.canDispatch(child);
+              const check = () => {
+                this.authority(agent.id, manager.id);
+                this.store.mandates.canDispatch(this.store.getTask(child.id));
+              };
+              const started = await this.startCreated(
+                'mandate-dispatch:' + child.id,
+                child.id,
+                agent,
+                check,
+              );
+              if (started.run || started.deferred) this.store.settleManagerEvent(event.id);
+              else
+                this.store.deferManagerEvent(event.id, JSON.stringify(started), Date.now() + 30000);
+              continue;
+            }
           }
           const late = this.lateJobNotice(event);
           if (late?.state === 'ready') {
@@ -3803,8 +4159,11 @@ export class Managers {
             continue;
           }
           const payload = JSON.parse(event.payload);
-          const instructions =
-            payload.deliveryOnly && event.taskId
+          const instructions = event.id.startsWith('manager-event:mandate-message:')
+            ? 'Relay this exact project outcome or decision in the owner language. Include each exact result link as a Markdown link using the host origin ' +
+              this.webOrigin() +
+              '. Do not execute any work.'
+            : payload.deliveryOnly && event.taskId
               ? this.deliveryNotice(event.taskId, payload.resultId, payload.deliveryText)
               : this.lateJobNotice(event)
                 ? 'Read detail for this exact task. Briefly report the newest Job recovery fact and who takes the next step. Clearly distinguish the ended old attempt, a pending or entered Worker continuation, and actual report delivery. The host handles safe continuation. Ask for help only if detail identifies a specific missing fact or permission.'
@@ -3833,7 +4192,14 @@ export class Managers {
           });
           const seq = agent.session.seq;
           const receiptStart = isReceiptSeq(seq)
-            ? { sessionId: agent.id, managerId: manager.id, seq }
+            ? {
+                sessionId: agent.id,
+                managerId: manager.id,
+                seq,
+                ...(event.id.startsWith('manager-event:mandate-message:')
+                  ? { origin: this.webOrigin() }
+                  : {}),
+              }
             : undefined;
           if (
             !this.store.claimManagerEvent(
@@ -3855,6 +4221,7 @@ export class Managers {
             this.scopes.get(agent.id)?.nativeTurn?.restrict();
             this.recoveryScopes.set(agent.id, { taskId: event.taskId, messageId: message.id });
           } else if (
+            event.id.startsWith('manager-event:mandate-message:') ||
             this.lateJobNotice(event) ||
             event.id.startsWith('manager-event:continuation-blocked:') ||
             event.id.startsWith('manager-event:gitlab-release:') ||
@@ -3904,13 +4271,14 @@ export class Managers {
   }
   async dispose(): Promise<void> {
     this.closed = true;
+    this.mandateStop.abort();
     if (this.timer) clearInterval(this.timer);
     for (const scope of this.scopes.values()) scope.retire();
     await Promise.allSettled([...this.botWrites.values()].map((write) => write.promise));
     for (const { agent } of this.scopes.values())
       if (agent.status === 'running') agent.cancel({ kind: 'user' }, { keepInbox: true });
     await Promise.allSettled([...this.scopes.values()].map(({ agent }) => agent.whenIdle()));
-    await Promise.allSettled([...this.finishing.values()]);
+    await Promise.allSettled([...this.finishing.values(), ...this.waking.values()]);
     for (const scope of this.scopes.values()) scope.release();
     this.scopes.clear();
     this.recoveryScopes.clear();

@@ -136,6 +136,7 @@ async function patch(
     data = roles[role].data,
     fullAccess = false,
     gitLabObserverOrigin,
+    allowedRoots,
   } = {},
 ) {
   const { profile } = roles[role];
@@ -152,6 +153,7 @@ async function patch(
           fullAccess,
           managerWakesPerHour,
           gitLabObserverOrigin,
+          allowedRoots,
           ...(paired ? { mirrorDir } : {}),
         },
       },
@@ -536,6 +538,19 @@ try {
     await smokeDispatchContinuity({
       base,
       bundle,
+      configure,
+      launch,
+      stop,
+      call,
+      makeBot,
+      probe,
+      wait,
+    });
+  } else if (process.env.SUPER_BOT_TEST_MANDATES === '1') {
+    const { smokeMandates } = await import('./smoke-mandates.mjs');
+    await smokeMandates({
+      data: roles.web.data,
+      base,
       configure,
       launch,
       stop,

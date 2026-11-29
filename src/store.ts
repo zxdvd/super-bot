@@ -111,6 +111,7 @@ import type {
   RecoveryCheck,
 } from './read-only-recovery.ts';
 import { readDeliveryLinks, readPrimaryDeliveryLink } from './delivery-artifacts.ts';
+import { Mandates } from './store/mandates.ts';
 import { parseWorkdirRequest } from './workdir.ts';
 import type { CapturedEvidence } from './evidence.ts';
 import type { BotMemory } from './bot-memory.ts';
@@ -201,6 +202,7 @@ function workerReportPayload(
 }
 
 export class Store {
+  readonly mandates: Mandates;
   readonly db: DatabaseSync;
   private captureFeishuDelivery?: (botId: string, resultId: string) => void;
 
@@ -209,6 +211,7 @@ export class Store {
     readonly memory?: BotMemory,
   ) {
     this.db = openLedger(path);
+    this.mandates = new Mandates(this);
     freezeHistoricalDeliveries(this.db);
   }
   registerFeishuDeliveryCapture(capture: (botId: string, resultId: string) => void): () => void {
@@ -255,9 +258,20 @@ export class Store {
     this.event(kind, taskId, data);
   }
   private event(kind: string, taskId: string | null, data: unknown): void {
-    this.db
+    const inserted = this.db
       .prepare('INSERT INTO events(taskId,kind,data,createdAt) VALUES (?,?,?,?)')
       .run(taskId, kind, JSON.stringify(data), Date.now());
+    const fact = data as { kind?: string; decision?: string };
+    if (
+      taskId &&
+      (kind === 'result.accepted' ||
+        kind === 'result.rejected' ||
+        kind === 'task.revised' ||
+        kind === 'task.cancelled' ||
+        (kind === 'manager.reviewed' && fact.decision === 'accept') ||
+        (kind === 'run.settled' && (fact.kind === 'failed' || fact.kind === 'blocked')))
+    )
+      this.mandates.childChanged(taskId, kind + ':' + inserted.lastInsertRowid);
   }
   createBot(requestId: string, input: NewBot, materials: ReferenceMaterial[] = []): Bot {
     const payload = botDraft(input);
@@ -917,7 +931,7 @@ export class Store {
       if (
         (Number(row.attempts) > 0 || payload.messageId != null) &&
         !(
-          payload.deliveryOnly &&
+          (payload.deliveryOnly || id.startsWith('manager-event:mandate-message:')) &&
           typeof payload.messageId === 'string' &&
           payload.messageId.length > 0 &&
           payload.deliveryAttemptEnd?.messageId === payload.messageId
@@ -973,6 +987,14 @@ export class Store {
       AND coalesce(json_extract(payload,'$.deliveryOnly'),0)=0
       AND json_extract(payload,'$.messageId')=? AND json_extract(payload,'$.botId')=?`)
       .get(id, taskId, Number(scopeOnly), messageId, botId);
+  }
+  retryMissingMandateNotice(id: string, messageId: string, endSeq: number) {
+    if (!id.startsWith('manager-event:mandate-message:')) return;
+    this.db
+      .prepare(
+        "UPDATE outbox SET state=CASE WHEN attempts<3 THEN 'pending' ELSE 'unknown' END,payload=json_set(payload,'$.deliveryAttemptEnd',json(?),'$.nextAttemptAt',?) WHERE id=? AND state IN ('entered','unknown') AND json_extract(payload,'$.messageId')=?",
+      )
+      .run(JSON.stringify({ messageId, endSeq }), Date.now() + 30000, id, messageId);
   }
   managerEventUnknown(id: string): void {
     // Idle/entry alone is not permission to repeat a notification.
@@ -1054,7 +1076,7 @@ export class Store {
     // A legacy pending row with any prior enqueue hint is NOT proof that delivery never happened.
     this.db
       .prepare(
-        "UPDATE outbox SET state='unknown' WHERE kind='manager.notify' AND state='pending' AND (attempts>0 OR json_extract(payload,'$.messageId') IS NOT NULL) AND NOT (coalesce(json_extract(payload,'$.deliveryOnly'),0)=1 AND json_extract(payload,'$.messageId') IS NOT NULL AND coalesce(json_extract(payload,'$.deliveryAttemptEnd.messageId')=json_extract(payload,'$.messageId'),0)=1)",
+        "UPDATE outbox SET state='unknown' WHERE kind='manager.notify' AND state='pending' AND (attempts>0 OR json_extract(payload,'$.messageId') IS NOT NULL) AND NOT ((coalesce(json_extract(payload,'$.deliveryOnly'),0)=1 OR id LIKE 'manager-event:mandate-message:%') AND json_extract(payload,'$.messageId') IS NOT NULL AND coalesce(json_extract(payload,'$.deliveryAttemptEnd.messageId')=json_extract(payload,'$.messageId'),0)=1)",
       )
       .run();
     // Keep entered delivery attempts until the adapter verifies their durable turn/end; never requeue on restart alone.
@@ -1197,7 +1219,14 @@ export class Store {
           .prepare(
             "UPDATE outbox SET state='done',payload=json_set(payload,'$.chatDelivery',json(?)) WHERE id=?",
           )
-          .run(JSON.stringify({ sessionId, ...proof }), id);
+          .run(
+            JSON.stringify({
+              sessionId,
+              ...proof,
+              ...(id.startsWith('manager-event:mandate-message:') ? { at: Date.now() } : {}),
+            }),
+            id,
+          );
         if (readManagerProblem(this.db, payload.botId)?.eventId === id)
           this.managerProblem(payload.botId, '');
         this.event('manager.delivered', row.taskId as string | null, {
@@ -1614,55 +1643,7 @@ export class Store {
           ? this.db.prepare('SELECT result FROM requests WHERE id=?').get(intentId)
           : undefined;
         if (prior) return JSON.parse(String(prior.result)) as Task;
-        const bot = this.getBot(intent.botId),
-          context = this.currentBotContext(intent.botId);
-        const convention = conventionOverride ?? this.memory?.defaultConvention(bot.id);
-        if (convention !== undefined)
-          context.workConvention = {
-            text: convention,
-            source: conventionOverride === undefined ? 'default' : 'override',
-          };
-        const id = randomUUID(),
-          now = Date.now();
-        this.db
-          .prepare(
-            'INSERT INTO tasks(id,botId,goal,scope,acceptance,reviewPolicy,controlMode,createdAt,updatedAt,botConfigRevision,botContext,workdirRequest) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
-          )
-          .run(
-            id,
-            intent.botId,
-            intent.goal,
-            intent.scope,
-            intent.acceptance,
-            intent.reviewPolicy,
-            intent.startPaused ? 'paused' : 'auto',
-            now,
-            now,
-            bot.configRevision,
-            JSON.stringify(context),
-            intent.workdir ? JSON.stringify(intent.workdir) : null,
-          );
-        this.db
-          .prepare('INSERT INTO inputs(id,taskId,kind,content,createdAt) VALUES (?,?,?,?,?)')
-          .run(randomUUID(), id, 'goal', intent.goal, now);
-        this.event('task.created', id, {
-          taskRevision: 1,
-          ...(source ? { source } : {}),
-          ...(release ? { release } : {}),
-        });
-        this.enqueueManager(
-          intent.botId,
-          `created:${id}`,
-          '有新任务，请检查授权范围与验收条件后安排。',
-          id,
-        );
-        if (!intent.scope || !intent.acceptance)
-          this.db
-            .prepare(
-              'INSERT INTO attentions(id,taskId,kind,question,taskRevision,createdAt) VALUES (?,?,?,?,?,?)',
-            )
-            .run(randomUUID(), id, 'input', '请补充任务范围和验收条件，然后再安排执行。', 1, now);
-        const task = this.getTask(id);
+        const task = this.insertTask(intent, source, conventionOverride, release);
         // Same transaction as Task/Input/Event/Outbox: a crash cannot leave an unclaimed intent.
         if (intentId)
           this.db
@@ -1671,6 +1652,66 @@ export class Store {
         return task;
       },
     );
+  }
+  /** Called inside the owner-create or mandate-decision transaction. */
+  insertTask(
+    intent: NewTask & { reviewPolicy: Task['reviewPolicy'] },
+    source?: ChatSource,
+    conventionOverride?: string,
+    release?: { reference: string; jobName?: string; requiresJobName?: boolean },
+    mandateId?: string,
+  ): Task {
+    if (!this.db.isTransaction) throw new Error('Task creation requires a ledger transaction');
+    const bot = this.getBot(intent.botId),
+      context = this.currentBotContext(intent.botId);
+    const convention = conventionOverride ?? this.memory?.defaultConvention(bot.id);
+    if (convention !== undefined)
+      context.workConvention = {
+        text: convention,
+        source: conventionOverride === undefined ? 'default' : 'override',
+      };
+    const id = randomUUID(),
+      now = Date.now();
+    this.db
+      .prepare(
+        'INSERT INTO tasks(id,botId,goal,scope,acceptance,reviewPolicy,controlMode,createdAt,updatedAt,botConfigRevision,botContext,workdirRequest,mandateId) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
+      )
+      .run(
+        id,
+        intent.botId,
+        intent.goal,
+        intent.scope ?? '',
+        intent.acceptance ?? '',
+        intent.reviewPolicy,
+        intent.startPaused ? 'paused' : 'auto',
+        now,
+        now,
+        bot.configRevision,
+        JSON.stringify(context),
+        intent.workdir ? JSON.stringify(intent.workdir) : null,
+        mandateId ?? null,
+      );
+    this.db
+      .prepare('INSERT INTO inputs(id,taskId,kind,content,createdAt) VALUES (?,?,?,?,?)')
+      .run(randomUUID(), id, 'goal', intent.goal, now);
+    this.event('task.created', id, {
+      taskRevision: 1,
+      ...(source ? { source } : {}),
+      ...(release ? { release } : {}),
+    });
+    this.enqueueManager(
+      intent.botId,
+      `created:${id}`,
+      '有新任务，请检查授权范围与验收条件后安排。',
+      id,
+    );
+    if (!intent.scope || !intent.acceptance)
+      this.db
+        .prepare(
+          'INSERT INTO attentions(id,taskId,kind,question,taskRevision,createdAt) VALUES (?,?,?,?,?,?)',
+        )
+        .run(randomUUID(), id, 'input', '请补充任务范围和验收条件，然后再安排执行。', 1, now);
+    return this.getTask(id);
   }
   getTask(id: string): Task {
     const task = this.db.prepare('SELECT * FROM tasks WHERE id=?').get(id) as unknown as
@@ -1828,6 +1869,14 @@ export class Store {
     result: Result | null,
     historical = false,
   ): ChatDeliveryStatus | null {
+    if (
+      task.mandateId &&
+      result &&
+      task.lifecycle === 'completed' &&
+      !this.mandates.deliverEach(task) &&
+      !this.managerEvent('manager-event:delivery:' + result.id)
+    )
+      return null;
     return readChatDeliveryStatus(this.db, task, result, historical);
   }
   taskDetail(id: string) {
@@ -3046,6 +3095,7 @@ export class Store {
     transferSlot = false,
   ): Run {
     const taskId = task.id;
+    this.mandates.canDispatch(task);
     this.assertNoTaskClose(taskId);
     if (task.lifecycle !== 'open' || task.controlMode !== 'auto' || !task.scope || !task.acceptance)
       throw new AppError('not-ready', '任务当前不能自动执行，请核对目标和管理方式。');
@@ -3213,12 +3263,16 @@ export class Store {
     const inbound = this.db.prepare(
       'SELECT 1 FROM feishu_inbound_receipts WHERE nativeMessageId=?',
     );
+    const parentTask = this.getTask(run.taskId);
+    if (parentTask.mandateId)
+      sources.push(...this.mandates.sources(parentTask.botId, parentTask.mandateId));
     return sources.filter((source) =>
       (source.messages ?? [source]).some(({ messageId }) => inbound.get(messageId)),
     );
   }
   dispatchBinding(run: Run): Binding & { sessionId: string } {
     const task = this.getTask(run.taskId);
+    this.mandates.canDispatch(task);
     const b = this.activeBinding(run.taskId);
     this.assertNoTaskClose(run.taskId);
     if (
@@ -5946,7 +6000,10 @@ export class Store {
           if (verdict === 'rework' && reworks >= 2)
             this.db.prepare("UPDATE tasks SET controlMode='paused' WHERE id=?").run(taskId);
         }
-        if (decision !== 'rework')
+        if (
+          decision !== 'rework' &&
+          (decision !== 'accept' || !task.mandateId || this.mandates.deliverEach(task))
+        )
           this.enqueueManager(botId, `delivery:${resultId}`, RESULT_DELIVERY_REASON, taskId, 5, {
             resultId,
             taskRevision: task.taskRevision,

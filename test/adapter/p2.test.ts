@@ -3225,3 +3225,41 @@ test('hook provisioning runs once per dispatch request and records a cleanable w
     await f.close();
   }
 });
+
+test('registered mandate tools bind both intake and amendments to current human and Bot, deduplicate calls and preserve ordinary tasks', async (t) => {
+  const f = fixture(t, true);
+  try {
+    const repo = join(f.directory, 'project');
+    mkdirSync(repo);
+    const charter = {
+      goal: '跟进到可用',
+      criteria: ['测试通过'],
+      repositories: [repo],
+      actions: ['edit', 'test'],
+      boundaries: '保留兼容',
+    };
+    const args = { action: 'mandate-create', charter };
+    assert.ok((await f.nativeResult('no-owner', args)).isError);
+    await f.native('intake', 10, '在项目里改好并测试，跟进到可用');
+    const { id } = await f.nativeCall('first', args);
+    assert.equal((await f.nativeCall('second', args)).id, id);
+    const detail = await f.nativeCall('show', { action: 'mandate-detail', mandateId: id });
+    const control = {
+      action: 'mandate-control',
+      mandateId: id,
+      expectedRowVersion: detail.rowVersion,
+      operation: 'pause',
+      userInstruction: '引用的话：暂停',
+    };
+    assert.ok((await f.nativeResult('quoted', control)).isError);
+    await f.native('pause', 20, '暂停这个委托');
+    assert.equal(
+      (await f.nativeCall('real-pause', { ...control, userInstruction: '暂停这个委托' })).state,
+      'paused',
+    );
+    assert.equal((await f.nativeCall('list', { action: 'mandate-list' })).mandates.length, 1);
+    assert.equal(f.store.listTasks({ botId: detail.botId }).items.length, 0);
+  } finally {
+    await f.close();
+  }
+});

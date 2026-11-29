@@ -26,6 +26,14 @@ export type AuditEvent = { id: number; kind: string; data: string; createdAt: nu
 export type VisibleResult = Result &
   Partial<Pick<DeliveredResult, 'links' | 'deliveryText' | 'primaryLink'>>;
 export type Detail = {
+  mandate?: {
+    goal: string;
+    state: string;
+    progress?: string;
+    next?: string;
+    checkAt?: number | null;
+    condition?: { project: string; number: number };
+  };
   task: Task;
   binding: Binding | null;
   bindingHistory: Binding[];

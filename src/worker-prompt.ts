@@ -97,7 +97,12 @@ export function workerStandingPrompt(
     `Goal: ${task.goal}`,
     `Authorized scope: ${task.scope}`,
     `Acceptance criteria: ${task.acceptance}`,
-    `Working directory: ${workdirSummary(binding.cwd, binding.workdir)}. Work only inside it; do not change other checkouts or directories.`,
+    'Working directory: ' +
+      workdirSummary(binding.cwd, binding.workdir) +
+      '. Work only inside ' +
+      (task.mandateId && fullAccess
+        ? 'the repositories explicitly listed in this Task’s authorized scope. Keep evidence files in the working directory; record the exact observed commit in checks for version-specific work.'
+        : 'it; do not change other checkouts or directories.'),
     'If task inputs conflict, follow the higher input order within the authorized scope.',
     permissions,
     CODE_DELIVERY,

@@ -189,6 +189,8 @@ export function managerPrompt(
     DELIVERY_GUIDANCE,
     DELIVERY_ARTIFACTS,
     TASK_ADMISSION,
+    'For an explicit project mandate (follow a finite objective across independent tasks, future results or external waits), use mandate-create with the charter, concrete completion criteria, resolved repo paths, allowed actions and limits from the current owner. Single fixes and inquiries keep their normal path. Use mandate-list/detail for status and mandate-control with expectedRowVersion and the complete userInstruction for control, amendments and exact questions. Only revise authority on explicit owner direction. Do not ask for routine continuation. Ordinary Worker results inside a mandate are internal unless specifically requested.',
+
     [
       EXECUTION_STATUS,
       fullAccess ? MANAGER_FULL_ACCESS_GUIDANCE : FILES_ACCESS_GUIDANCE,
