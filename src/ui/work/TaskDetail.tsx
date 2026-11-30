@@ -245,6 +245,12 @@ export function TaskDetailHeader({
               </>
             )}
           </div>
+          {detail.reviewWatch.staleAt && (
+            <div>
+              评审长期无变化，已于 {time(detail.reviewWatch.staleAt)}{' '}
+              暂停轮询。恢复自动管理后会立即重新检查。
+            </div>
+          )}
           {detail.reviewWatch.observedAt && (
             <div>最近读回 · {time(detail.reviewWatch.observedAt)}</div>
           )}

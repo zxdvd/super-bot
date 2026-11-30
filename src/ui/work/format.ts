@@ -301,8 +301,11 @@ export function stageText(task: Task, readOnly = false): string {
     if (!requiresHumanAcceptance(task)) return resultReviewLabel(task);
     if (task.activity === 'working') return 'Bot 跟进中';
   }
+  if (task.controlMode === 'paused' && task.lifecycle === 'open' && task.reviewFollowUp === 'stale')
+    return '评审闲置，已停查';
   if (task.status === 'unscheduled' && task.controlMode === 'auto' && task.reviewFollowUp)
     return {
+      stale: '评审闲置，已停查',
       reading: '正在读取评审',
       waiting: '等待评审变化',
       pending: '评审反馈待处理',

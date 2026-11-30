@@ -1,9 +1,11 @@
+import { isDeepStrictEqual } from 'node:util';
 import { AppError, type Run, type WorkReport } from '../model.ts';
 import { parseReviewUrl, type ReviewSnapshot, type ReviewTarget } from '../review-source.ts';
 import type { Store } from '../store.ts';
 import { writeTransaction } from './transactions.ts';
 
-const POLL_MS = 60_000;
+export type ReviewPollingPolicy = { reviewPollSeconds?: number; reviewStaleDays?: number };
+const DAY_MS = 86_400_000;
 const TERMINAL = '@terminal';
 
 type Row = {
@@ -18,6 +20,8 @@ type Row = {
   observedAt: number | null;
   nextCheckAt: number | null;
   failures: number;
+  lastActivityAt: number | null;
+  staleAt: number | null;
   needsRead: number;
   error: string | null;
   lastDisposition: string | null;
@@ -36,6 +40,13 @@ export type DueReview = {
   mandateRevision: number;
   nextCheckAt: number;
 };
+// Feedback identities differ between SSH and REST. Keep the reader that produced the first complete snapshot.
+function watchTarget(url: string, transport: unknown): ReviewTarget {
+  const target = parseReviewUrl(url);
+  if (target.provider === 'gerrit' && (transport === 'ssh' || transport === 'rest'))
+    target.gerritTransport = transport;
+  return target;
+}
 function unpack(row: Row): ReviewSnapshot | null {
   return row.snapshot && JSON.parse(row.snapshot);
 }
@@ -55,7 +66,33 @@ function matches(batch: Batch, snapshot: ReviewSnapshot) {
 }
 
 export class ReviewWatches {
-  constructor(private store: Store) {}
+  private readonly interval: number;
+  private readonly staleAfter: number;
+  constructor(
+    private store: Store,
+    { reviewPollSeconds = 60, reviewStaleDays = 14 }: ReviewPollingPolicy = {},
+  ) {
+    if (
+      !Number.isInteger(reviewPollSeconds) ||
+      reviewPollSeconds < 5 ||
+      reviewPollSeconds > 86400 ||
+      !Number.isInteger(reviewStaleDays) ||
+      reviewStaleDays < 0 ||
+      reviewStaleDays > 3650
+    )
+      throw new AppError('review-config', '请核对评审轮询秒数和闲置天数。');
+    this.interval = reviewPollSeconds * 1000;
+    this.staleAfter = reviewStaleDays * DAY_MS;
+    const previous = Number(this.store.get('review-poll-seconds') ?? 60);
+    if (previous !== reviewPollSeconds)
+      writeTransaction(this.db, () => {
+        this.db
+          .prepare(`UPDATE review_watches SET nextCheckAt=observedAt+?,generation=generation+1
+        WHERE observedAt IS NOT NULL AND nextCheckAt>? AND needsRead=0 AND error IS NULL`)
+          .run(this.interval, Date.now());
+        this.store.set('review-poll-seconds', String(reviewPollSeconds));
+      });
+  }
   private get db() {
     return this.store.db;
   }
@@ -95,17 +132,21 @@ export class ReviewWatches {
       pendingCount: Object.keys(pendingVersions(row)).length,
       version: row.version,
       observedAt: row.observedAt,
+      lastActivityAt: row.lastActivityAt,
+      staleAt: row.staleAt,
       nextCheckAt: row.nextCheckAt !== null && this.allowed(taskId) ? row.nextCheckAt : null,
       error: row.error,
       lastDisposition: row.lastDisposition,
     };
   }
-  followUp(taskId: string): 'reading' | 'waiting' | 'pending' | 'unavailable' | undefined {
+  followUp(
+    taskId: string,
+  ): 'reading' | 'waiting' | 'pending' | 'unavailable' | 'stale' | undefined {
     const state = this.db
-      .prepare(`SELECT CASE WHEN error IS NOT NULL THEN 'unavailable' WHEN observedAt IS NULL OR needsRead=1 THEN 'reading'
+      .prepare(`SELECT CASE WHEN staleAt IS NOT NULL THEN 'stale' WHEN error IS NOT NULL THEN 'unavailable' WHEN observedAt IS NULL OR needsRead=1 THEN 'reading'
       WHEN pending!='{}' THEN 'pending' ELSE 'waiting' END AS state FROM review_watches WHERE taskId=?`)
       .get(taskId);
-    return state?.state as 'reading' | 'waiting' | 'pending' | 'unavailable' | undefined;
+    return state?.state as 'reading' | 'waiting' | 'pending' | 'unavailable' | 'stale' | undefined;
   }
   private allowed(taskId: string) {
     const task = this.store.getTask(taskId);
@@ -126,7 +167,7 @@ export class ReviewWatches {
   }
   due(now = Date.now()): DueReview[] {
     return this.db
-      .prepare(`SELECT w.taskId,w.url,w.generation,w.nextCheckAt,t.taskRevision,coalesce(m.revision,0) AS mandateRevision
+      .prepare(`SELECT w.taskId,w.url,w.generation,w.nextCheckAt,CASE WHEN w.snapshot IS NOT NULL THEN coalesce(json_extract(w.snapshot,'$.gerritTransport'),'rest') END AS transport,t.taskRevision,coalesce(m.revision,0) AS mandateRevision
       FROM review_watches w JOIN tasks t ON t.id=w.taskId JOIN bots b ON b.id=t.botId
       LEFT JOIN mandates m ON m.id=t.mandateId WHERE w.nextCheckAt<=? AND t.lifecycle='open' AND t.controlMode='auto'
       AND b.deletedAt IS NULL AND (m.state IS NULL OR m.state='active') ORDER BY w.nextCheckAt,w.taskId`)
@@ -134,7 +175,7 @@ export class ReviewWatches {
       .filter((r) => this.allowed(String(r.taskId)))
       .map((r) => ({
         taskId: String(r.taskId),
-        target: parseReviewUrl(r.url),
+        target: watchTarget(String(r.url), r.transport),
         generation: Number(r.generation),
         nextCheckAt: Number(r.nextCheckAt),
         taskRevision: Number(r.taskRevision),
@@ -170,7 +211,11 @@ export class ReviewWatches {
       )
       .run(
         reason.slice(0, 500),
-        now + Math.min(30 * POLL_MS, POLL_MS * 2 ** Math.min(row.failures, 5)),
+        now +
+          Math.min(
+            Math.max(this.interval, 30 * 60_000),
+            this.interval * 2 ** Math.min(row.failures, 12),
+          ),
         row.taskId,
       );
   }
@@ -193,6 +238,8 @@ export class ReviewWatches {
       )
         pending[TERMINAL] = row.generation + 1;
     }
+    const activityAt =
+      row.lastActivityAt === null || !isDeepStrictEqual(prior, snapshot) ? now : row.lastActivityAt;
     const encoded = JSON.stringify(pending);
     const changed =
       prior?.head !== snapshot.head ||
@@ -202,28 +249,60 @@ export class ReviewWatches {
       row.error !== null ||
       row.needsRead === 1;
     this.db
-      .prepare(`UPDATE review_watches SET snapshot=?,pending=?,observedAt=?,nextCheckAt=?,error=NULL,failures=0,needsRead=0,
+      .prepare(`UPDATE review_watches SET snapshot=?,pending=?,observedAt=?,lastActivityAt=?,nextCheckAt=?,error=NULL,failures=0,needsRead=0,
       version=version+?,generation=generation+1 WHERE taskId=?`)
       .run(
         JSON.stringify(snapshot),
         encoded,
         now,
-        snapshot.state === 'open' ? now + POLL_MS : null,
+        activityAt,
+        snapshot.state === 'open' ? now + this.interval : null,
         Number(changed),
         row.taskId,
       );
+    if (
+      this.staleAfter &&
+      now - activityAt >= this.staleAfter &&
+      snapshot.state === 'open' &&
+      encoded === '{}'
+    ) {
+      const task = this.store.getTask(row.taskId);
+      if (
+        task.status === 'unscheduled' &&
+        !this.store.pendingInput(task.id) &&
+        !this.deferredOwnerWork(task.id) &&
+        !this.db.prepare("SELECT 1 FROM attentions WHERE taskId=? AND state='open'").get(task.id) &&
+        !this.db
+          .prepare('SELECT 1 FROM resources h JOIN runs r ON r.id=h.runId WHERE r.taskId=?')
+          .get(task.id)
+      ) {
+        this.store.controlTask(
+          'review-stale:' + task.id + ':' + task.rowVersion,
+          task.id,
+          task.rowVersion,
+          'paused',
+        );
+        this.db
+          .prepare(
+            'UPDATE review_watches SET staleAt=?,lastActivityAt=?,nextCheckAt=NULL WHERE taskId=?',
+          )
+          .run(now, activityAt, task.id);
+        this.store.note('review.stale', task.id, { lastActivityAt: activityAt });
+        return;
+      }
+    }
     this.wake(row.taskId);
   }
   controlChanged(taskId: string) {
     const row = this.row(taskId);
-    if (!row) return;
+    if (!row || (row.staleAt !== null && !this.allowed(taskId))) return;
     if (row.runId) {
       const run = this.store.getRun(row.runId);
       if (this.store.isUnsentDispatch(run)) this.retireUnsent(run);
     }
     this.db
-      .prepare(`UPDATE review_watches SET generation=generation+1,version=version+1,needsRead=1,nextCheckAt=?
-      WHERE taskId=? AND (nextCheckAt IS NOT NULL OR pending!='{}')`)
+      .prepare(`UPDATE review_watches SET generation=generation+1,version=version+1,needsRead=1,nextCheckAt=?,lastActivityAt=NULL,staleAt=NULL
+      WHERE taskId=? AND (staleAt IS NOT NULL OR nextCheckAt IS NOT NULL OR pending!='{}')`)
       .run(Date.now(), taskId);
   }
   mandateChanged(id: string) {
@@ -338,7 +417,7 @@ export class ReviewWatches {
   }
   targetForRun(runId: string): ReviewTarget | undefined {
     const row = this.forRun(runId);
-    return row && parseReviewUrl(row.url);
+    return row && watchTarget(row.url, unpack(row)?.gerritTransport ?? 'rest');
   }
   currentBatch(runId: string) {
     const row = this.forRun(runId);

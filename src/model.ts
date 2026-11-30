@@ -73,7 +73,7 @@ export type BotWorkSummary = {
 };
 
 export interface Task {
-  reviewFollowUp?: 'reading' | 'waiting' | 'pending' | 'unavailable';
+  reviewFollowUp?: 'reading' | 'waiting' | 'pending' | 'unavailable' | 'stale';
   mandateId?: string | null;
   id: string;
   botId: string;

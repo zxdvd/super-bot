@@ -35,6 +35,8 @@ export type Detail = {
     error: string | null;
     nextCheckAt: number | null;
     observedAt: number | null;
+    lastActivityAt?: number | null;
+    staleAt?: number | null;
   } | null;
   mandate?: {
     goal: string;

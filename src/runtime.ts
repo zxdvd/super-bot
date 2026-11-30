@@ -13,6 +13,9 @@ export interface RuntimeOptions extends WorkdirConfig {
   workerModel?: ModelSelection;
   gitLabObserverOrigin?: string;
   gerritObserverOrigin?: string;
+  gerritSshHost?: string;
+  reviewPollSeconds?: number;
+  reviewStaleDays?: number;
   /** Automatic Bot wakes per Bot per rolling hour (default 20). */
   managerWakesPerHour?: number;
   /** Bots woken at the same time (default 2). */

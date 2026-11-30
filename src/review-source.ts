@@ -1,9 +1,13 @@
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { promisify } from 'node:util';
 import { AppError } from './model.ts';
 import { gitLabReader, readJsonBody, type GitLabRequest } from './gitlab-client.ts';
 import { gitLabObservationOrigin } from './work-stage.ts';
 
 export type ReviewTarget = {
   provider: 'gitlab' | 'gerrit';
+  gerritTransport?: 'rest' | 'ssh';
   origin: string;
   project: string;
   number: number;
@@ -14,12 +18,18 @@ export type ReviewSnapshot = {
   head: string;
   state: 'open' | 'merged' | 'closed';
   commit?: string;
+  activityStamp?: string;
+  gerritTransport?: 'ssh';
   /** Gerrit project rules are context for the Worker; their neutral states do not schedule a run. */
   submitRequirements?: Record<string, string>;
   facts: Record<string, string>;
 };
 
-type Config = { gitLabObserverOrigin?: string; gerritObserverOrigin?: string };
+type Config = {
+  gitLabObserverOrigin?: string;
+  gerritObserverOrigin?: string;
+  gerritSshHost?: string;
+};
 type JsonObject = Record<string, unknown>;
 const invalid = () => new AppError('review-data', '评审服务返回的对象、版本或分页数据不完整。');
 const badUrl = () => new AppError('review-url', '需要明确的 HTTPS GitLab MR 或 Gerrit CR 链接。');
@@ -252,7 +262,7 @@ async function gitlabSnapshot(
     JSON.stringify(endFacts) !== JSON.stringify(firstStatus)
   )
     throw new AppError('review-stale', '读取讨论期间 MR 或流水线已更新，稍后重新读取。');
-  return { ...identity, facts };
+  return { ...identity, activityStamp: str(end.updated_at), facts };
 }
 
 function gerritIdentity(v: unknown, target: ReviewTarget) {
@@ -427,8 +437,207 @@ async function gerritSnapshot(
   return {
     head,
     state,
+    activityStamp: str(end.updated),
     facts,
     ...(Object.keys(submitRequirements).length ? { submitRequirements } : {}),
+  };
+}
+
+const sshExec = promisify(execFile);
+async function runGerritQuery(args: string[], signal: AbortSignal) {
+  try {
+    const { stdout } = await sshExec('ssh', args, {
+      cwd: '/',
+      encoding: 'utf8',
+      timeout: 12_000,
+      killSignal: 'SIGKILL',
+      maxBuffer: 1024 * 1024,
+      signal,
+    });
+    return stdout;
+  } catch {
+    signal.throwIfAborted();
+    throw new AppError(
+      'review-ssh',
+      'Gerrit SSH 查询失败，请核对 SSH 主机、已知主机指纹、账号权限和 ssh-agent。',
+    );
+  }
+}
+
+function sshReviewer(value: unknown) {
+  const a = object(value);
+  const identity =
+    a.accountId != null ? String(id(a.accountId)) : str(a.username ?? a.email ?? a.name);
+  return {
+    identity,
+    name: str(a.username ?? a.name ?? a.email ?? identity),
+    own:
+      (a.accountId != null && identity === process.env.SUPER_BOT_GERRIT_REVIEW_ACCOUNT_ID) ||
+      (typeof a.username === 'string' &&
+        a.username === process.env.SUPER_BOT_GERRIT_REVIEW_USERNAME),
+  };
+}
+
+function sameSshChange(url: unknown, target: ReviewTarget): boolean {
+  if (typeof url !== 'string') return false;
+  const expected = [
+    target.url,
+    target.origin + '/' + target.number,
+    target.origin + '/c/' + target.number,
+    target.origin + '/#/c/' + target.number,
+  ];
+  return expected.includes(url.replace(/\/$/u, ''));
+}
+
+// The SSH query format exposes published comments without a thread resolution flag.
+async function gerritSshSnapshot(
+  target: ReviewTarget,
+  alias: string | undefined,
+  signal: AbortSignal,
+  query = runGerritQuery,
+): Promise<ReviewSnapshot> {
+  const hostname = alias ?? new URL(target.origin).hostname;
+  if (
+    !/^(?:[A-Za-z0-9_][A-Za-z0-9_.-]*@)?(?:[A-Za-z0-9][A-Za-z0-9_.-]*|\[[a-f0-9:]+\])$/i.test(
+      hostname,
+    )
+  )
+    throw new AppError('review-ssh-host', '请填写本机 SSH 主机别名或 user@host。');
+  const args = [
+    '-nT',
+    '-o',
+    'BatchMode=yes',
+    '-o',
+    'StrictHostKeyChecking=yes',
+    '-o',
+    'ClearAllForwardings=yes',
+    '-o',
+    'ForwardAgent=no',
+    ...(alias ? [] : ['-p', '29418']),
+    '--',
+    hostname,
+    'gerrit',
+    'query',
+    '--format=JSON',
+    '--current-patch-set',
+    '--patch-sets',
+    '--comments',
+    '--submit-records',
+    '--',
+    'change:' + target.number,
+  ];
+  const lines = (await query(args, signal)).trim().split('\n');
+  if (lines.length !== 2) throw invalid();
+  const row = object(JSON.parse(lines[0])),
+    stats = object(JSON.parse(lines[1]));
+  if (
+    stats.type !== 'stats' ||
+    stats.rowCount !== 1 ||
+    stats.moreChanges === true ||
+    !sameSshChange(row.url, target) ||
+    row.project !== target.project ||
+    String(row.number) !== String(target.number)
+  )
+    throw invalid();
+  const revision = object(row.currentPatchSet),
+    head = sha(revision.revision),
+    state = stateOf(row.status, 'NEW', 'ABANDONED', 'MERGED'),
+    facts: Record<string, string> = {};
+  if (state !== 'open') return { gerritTransport: 'ssh', head, state, facts };
+  const patches = array(row.patchSets).map(object);
+  if (!patches.some((p) => p.revision === head && p.number === revision.number)) throw invalid();
+  const patch = id(Number(revision.number));
+  for (const raw of array(revision.approvals ?? [])) {
+    const vote = object(raw),
+      label = str(vote.type),
+      score = String(vote.value);
+    if (!/^-?\d+$/u.test(score)) throw invalid();
+    if (Number(score) >= 0) continue;
+    const actor = sshReviewer(vote.by);
+    put(
+      facts,
+      'vote:' + label + ':' + actor.identity,
+      label + ' ' + score + ' by ' + actor.name + ' on patchset ' + patch,
+    );
+  }
+  // Older SSH formats omit UUIDs. Count identical occurrences without depending on response order.
+  const occurrences = new Map<string, number>();
+  const addComment = (kind: string, coords: unknown[], body: string, label: string) => {
+    const hash = createHash('sha256')
+      .update(JSON.stringify([...coords, body]))
+      .digest('hex');
+    const count = (occurrences.get(hash) ?? 0) + 1;
+    occurrences.set(hash, count);
+    facts[kind + ':' + hash + ':' + count] = label + '\n' + body;
+  };
+  for (const raw of array(row.comments ?? [])) {
+    const m = object(raw),
+      message = str(m.message),
+      body = gerritMessageBody(message);
+    if (!body || /^Uploaded patch set \d+\.?$/iu.test(body)) continue;
+    const header = /^Patch Set (\d+):([^\n]*)/u.exec(message);
+    if (
+      header &&
+      Number(header[1]) < patch &&
+      /\bVerified[+-]\d+/u.test(header[2]) &&
+      /^Build (?:failed|successful|succeeded|started|aborted)\b/iu.test(body)
+    )
+      continue;
+    const actor = sshReviewer(m.reviewer);
+    if (!actor.own)
+      addComment(
+        'message',
+        [actor.identity, id(m.timestamp), header?.[1]],
+        body,
+        'Gerrit message by ' + actor.name + (header ? ', patchset ' + header[1] : ''),
+      );
+  }
+  for (const p of patches) {
+    const n = id(Number(p.number));
+    for (const raw of array(p.comments ?? [])) {
+      const c = object(raw),
+        actor = sshReviewer(c.reviewer),
+        file = str(c.file),
+        body = str(c.message);
+      if (actor.own) continue;
+      const label =
+        'Gerrit published comment (resolution unknown), ' +
+        actor.name +
+        ', patchset ' +
+        n +
+        ' ' +
+        file +
+        ':' +
+        (c.line ?? 'file');
+      if (c.id != null) {
+        const uuid = str(c.id);
+        put(facts, 'comment:' + uuid, label + ' (id ' + uuid + ')\n' + body);
+      } else addComment('comment', [n, file, c.line ?? null, actor.identity], body, label);
+    }
+  }
+  const rules: Record<string, string> = {};
+  for (const [index, raw] of array(row.submitRecords ?? []).entries()) {
+    const record = object(raw),
+      status = str(record.status);
+    rules['submit record ' + (index + 1)] = status;
+    for (const item of array(record.labels ?? [])) {
+      const label = object(item);
+      rules['record ' + (index + 1) + ' / ' + str(label.label)] = str(label.status);
+    }
+    for (const item of array(record.requirements ?? [])) {
+      const requirement = object(item);
+      rules['record ' + (index + 1) + ' / ' + str(requirement.type)] = str(
+        requirement.fallbackText,
+      );
+    }
+  }
+  return {
+    gerritTransport: 'ssh',
+    state,
+    head,
+    facts,
+    activityStamp: String(id(row.lastUpdated)),
+    ...(Object.keys(rules).length ? { submitRequirements: rules } : {}),
   };
 }
 
@@ -436,7 +645,7 @@ export async function readReview(
   target: ReviewTarget,
   config: Config,
   signal: AbortSignal,
-  io: { gitlab?: GitLabRequest; request?: typeof fetch } = {},
+  io: { gitlab?: GitLabRequest; request?: typeof fetch; ssh?: typeof runGerritQuery } = {},
 ): Promise<ReviewSnapshot> {
   const parsed = parseReviewUrl(target.url);
   if (
@@ -460,12 +669,18 @@ export async function readReview(
   } else {
     if (gitLabObservationOrigin(config.gerritObserverOrigin) !== target.origin)
       throw new AppError('review-origin', '本端未配置此 Gerrit HTTPS 来源。');
-    snapshot = await gerritSnapshot(
-      target,
-      signal,
-      io.request ?? fetch,
-      process.env.SUPER_BOT_GERRIT_REVIEW_ACCOUNT_ID,
-    );
+    const useSsh = target.gerritTransport
+      ? target.gerritTransport === 'ssh'
+      : !!config.gerritSshHost ||
+        !(process.env.SUPER_BOT_GERRIT_USER || process.env.SUPER_BOT_GERRIT_TOKEN);
+    snapshot = useSsh
+      ? await gerritSshSnapshot(target, config.gerritSshHost, signal, io.ssh)
+      : await gerritSnapshot(
+          target,
+          signal,
+          io.request ?? fetch,
+          process.env.SUPER_BOT_GERRIT_REVIEW_ACCOUNT_ID,
+        );
   }
   if (Buffer.byteLength(JSON.stringify(snapshot), 'utf8') > 100_000)
     throw new AppError('review-size', '评审资料超过单次完整读取上限，请缩小讨论或由本人核对。');

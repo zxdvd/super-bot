@@ -464,3 +464,101 @@ test('an owner reply may conclude withdrawn feedback; explicit cancellation reti
     [next],
   );
 });
+
+test('global review cadence and idle expiry survive restart, preserve pending feedback and resume in place', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'review-expiry-')),
+    file = join(dir, 'db');
+  let store = new Store(file, undefined, { reviewPollSeconds: 300, reviewStaleDays: 2 });
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const owner = bot(store, 'stale'),
+    id = create(store, owner, 'tracked', mr),
+    day = 86400_000,
+    start = Date.now();
+  const empty: ReviewSnapshot = { head, state: 'open', facts: {}, activityStamp: 'initial' };
+  const due = () => store.reviewWatches.due(Number.MAX_SAFE_INTEGER).find((d) => d.taskId === id)!;
+  const observeAt = (now: number, s: ReviewSnapshot) => store.reviewWatches.observe(due(), s, now);
+  observeAt(start, empty);
+  assert.equal(watch(store, id).nextCheckAt, start + 300000);
+  store.close();
+  store = new Store(file, undefined, { reviewPollSeconds: 30, reviewStaleDays: 2 });
+  assert.equal(watch(store, id).nextCheckAt, start + 30000);
+  observeAt(start + day, { ...empty, activityStamp: 'updated' });
+  observeAt(start + 2 * day, { ...empty, activityStamp: 'updated' });
+  assert.equal(watch(store, id).lastActivityAt, start + day);
+  store.reviewWatches.failure(due(), 'offline', start + 3 * day);
+  assert.equal(watch(store, id).staleAt, null);
+  const feedback = { ...empty, facts: { a: 'new note' } };
+  observeAt(start + 3 * day, feedback);
+  observeAt(start + 6 * day, feedback);
+  assert.equal(watch(store, id).pendingCount, 1);
+  assert.equal(watch(store, id).staleAt, null);
+  observeAt(start + 7 * day, empty);
+  const old = due();
+  observeAt(start + 9 * day, empty);
+  assert.equal(watch(store, id).staleAt, start + 9 * day);
+  assert.equal(watch(store, id).lastActivityAt, start + 7 * day);
+  assert.equal(watch(store, id).nextCheckAt, null);
+  assert.equal(store.getTask(id).controlMode, 'paused');
+  assert.equal(store.getTask(id).reviewFollowUp, 'stale');
+  assert.equal(due(), undefined);
+  store.reviewWatches.observe(old, feedback, start + 10 * day);
+  assert.equal(watch(store, id).pendingCount, 0);
+  store.close();
+  store = new Store(file, undefined, { reviewPollSeconds: 30, reviewStaleDays: 0 });
+  assert.equal(due(), undefined);
+  store.controlTask('reactivate', id, store.getTask(id).rowVersion, 'auto');
+  observeAt(start + 11 * day, empty);
+  observeAt(start + 50 * day, empty);
+  assert.equal(watch(store, id).lastActivityAt, start + 11 * day);
+  assert.equal(watch(store, id).staleAt, null);
+  assert.equal(store.getTask(id).controlMode, 'auto');
+});
+
+test('v17 Gerrit feedback keeps its reader and pending identities after migration; new SSH watches stay on SSH', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'review-v17-')),
+    file = join(dir, 'db');
+  let store = new Store(file);
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const owner = bot(store, 'legacy-cr'),
+    id = create(store, owner, 'watch-rest', cr);
+  observe(store, id, { facts: { 'comment:old-id': 'existing REST feedback' } });
+  store.close();
+  const legacy = new DatabaseSync(file);
+  legacy.exec(
+    'ALTER TABLE review_watches DROP COLUMN lastActivityAt; ALTER TABLE review_watches DROP COLUMN staleAt; PRAGMA user_version=17',
+  );
+  legacy.close();
+  store = new Store(file);
+  const due = store.reviewWatches.due(Number.MAX_SAFE_INTEGER).find((d) => d.taskId === id)!;
+  assert.equal(due.target.gerritTransport, 'rest');
+  assert.equal(watch(store, id).pendingCount, 1);
+  const run = reserve(store, id, 'existing-work');
+  assert.equal(store.reviewWatches.targetForRun(run.id)?.gerritTransport, 'rest');
+  assert.match(store.reviewWatches.input(run.id)!, /old-id/);
+  const url = cr + '7';
+  const fresh = create(
+    store,
+    { ...owner, source: { ...owner.source, text: 'Track ' + url } },
+    'watch-ssh',
+    url,
+  );
+  const first = store.reviewWatches.due(Number.MAX_SAFE_INTEGER).find((d) => d.taskId === fresh)!;
+  assert.equal(first.target.gerritTransport, undefined);
+  store.reviewWatches.observe(first, {
+    state: 'open',
+    head,
+    gerritTransport: 'ssh',
+    facts: { a: 'new SSH feedback' },
+  });
+  assert.equal(
+    store.reviewWatches.due(Number.MAX_SAFE_INTEGER).find((d) => d.taskId === fresh)?.target
+      .gerritTransport,
+    'ssh',
+  );
+});

@@ -105,6 +105,18 @@ export const Config = Schema.object({
   gerritObserverOrigin: Schema.string().description(
     '允许持续跟进的 Gerrit HTTPS 实例，例如 https://review.example.com',
   ),
+  gerritSshHost: Schema.string().description(
+    'Gerrit 的 SSH 别名，例如 work-review；用户、端口和身份沿用本机 OpenSSH 配置。省略时使用实例主机的 29418 端口。',
+  ),
+  reviewPollSeconds: Schema.natural()
+    .min(5)
+    .max(86400)
+    .default(60)
+    .description('本端所有 Gerrit CR / GitLab MR 正常轮询间隔（秒）'),
+  reviewStaleDays: Schema.natural()
+    .max(3650)
+    .default(14)
+    .description('开放评审连续无变化多少天后暂停轮询；0 表示持续轮询'),
   gitLabObserverOrigin: Schema.string().description(
     '可选。GitLab 阶段条件的可信 HTTPS 来源，例如 https://gitlab.example.com；只读令牌由宿主启动环境提供',
   ),
@@ -165,7 +177,7 @@ export async function apply(
     (profile?.name ?? process.env.DSH_PROFILE) === 'desktop' ? 'desktop' : 'web';
   const peer = oppositeOwner(owner),
     binding = bindMirror(dataDir, owner, profile, config.mirrorDir);
-  const store = new Store(join(dataDir, 'ledger.sqlite'), new BotMemory(dataDir));
+  const store = new Store(join(dataDir, 'ledger.sqlite'), new BotMemory(dataDir), config);
   let pairingIssue = binding.issue;
   const mirrorReady =
     binding.pair &&
@@ -211,7 +223,7 @@ export async function apply(
     store,
     config.gitLabObserverOrigin,
     undefined,
-    config.gerritObserverOrigin,
+    config,
   );
   const feishu = await (feishuReady = startFeishuHost(
     ctx,

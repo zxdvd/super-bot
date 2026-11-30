@@ -214,6 +214,12 @@ function migrateLedger(db: DatabaseSync, fromVersion: number): void {
         DROP TABLE resources;
         ALTER TABLE resources_next RENAME TO resources;`);
     }
+    const reviewColumns = db.prepare('PRAGMA table_info(review_watches)').all();
+    if (!reviewColumns.some((column) => column.name === 'lastActivityAt')) {
+      db.exec(
+        'ALTER TABLE review_watches ADD COLUMN lastActivityAt INTEGER; ALTER TABLE review_watches ADD COLUMN staleAt INTEGER',
+      );
+    }
     db.exec(`PRAGMA user_version=${schemaVersion}`);
   });
 }

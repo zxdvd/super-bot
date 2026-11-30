@@ -270,9 +270,24 @@ DSH 的原生变更视图会包含同一轮期间工作树中的其他编辑，�
 
 在原 Bot 聊天里可以说「持续跟进 https://review.example.org/c/team/api/+/42 到合并。在这个仓库可改代码、跑测试、上传 patchset 并回复评论；涉及兼容性取舍就问我」。可以只授权分析。新意见回到同一项 Task 和 Worker。Bot 会保留原指示，汇总本轮处置，在需要你决定时回到原聊。打开任务可看到最后一次成功读取、待处理数、最近处置及读取故障。
 
-GitLab 使用上面的实例和读取凭据；Gerrit 配置 `gerritObserverOrigin` 为实例的 HTTPS origin。公开 Gerrit 可匿名读取，私有项目在启动宿主的环境中成对设置 `SUPER_BOT_GERRIT_USER` 和 `SUPER_BOT_GERRIT_TOKEN`（Gerrit HTTP 凭据）。如果 Worker 会代表账号发言，为对应配置实例设置 `SUPER_BOT_GITLAB_REVIEW_ACCOUNT_ID` 或 `SUPER_BOT_GERRIT_REVIEW_ACCOUNT_ID` 为平台数字账号 ID，避免自己的回复再唤醒 Worker。外部写入使用 Worker 已有的工具、权限及本次授权。
+GitLab 沿用上面的 HTTPS 实例和读取身份。Gerrit 新跟进默认通过宿主的 OpenSSH 执行一次只读 `gerrit query`。设置 `gerritObserverOrigin` 为评审链接的 HTTPS 来源，默认连接同一主机的 29418 端口。日常已使用 SSH 别名时，把 `gerritSshHost` 设为那个别名；SSH 的用户名、端口、跳板和密钥沿用宿主账号的 SSH 配置及可用的 ssh-agent。宿主需已信任该实例的主机指纹。
 
-首次读回会带上已有意见。GitLab 跟踪讨论、变更请求和当前 head 的失败流水线；Gerrit 跟踪评审消息、行内讨论、各标签的负分及提交要求。宿主运行时约每分钟读取，读取失败逐步退避。暂停、人工接管和关闭使用原有 Task 操作。合入后以确认的提交验收；关闭或 abandoned 会记录目标未达成，供本人或所属项目委托决定后续。[方案和验收](specs/changes/2026-11-review-followup/README.md)
+下面是 Super Bot 插件的全局配置示例。轮询选项同时适用于本端所有 GitLab MR 和 Gerrit CR。
+
+```yaml
+gerritObserverOrigin: https://review.example.org
+gerritSshHost: work-review
+reviewPollSeconds: 60
+reviewStaleDays: 14
+```
+
+- `reviewPollSeconds` 为正常检查间隔，默认 60 秒，可设 5～86400 秒。读取失败会逐步退避。
+- `reviewStaleDays` 默认 14 天，设为 0 可关闭自动停查。首次成功读回或恢复后开始计时，评审版本、平台更新时间、意见、票分等变化会重新计时。到期时会再完整读一次；开放评审没有待处理意见、执行或本人问题时，标记闲置并暂停。任务面板的「恢复自动管理」或原聊天的恢复指示可在同一 Task 上重新启动。读取失败不能证明评审闲置。
+- Gerrit SSH 查询返回当前 patchset 的票分、变更消息、各版本已发表的行内意见及提交记录。标准 SSH 格式省略线程解决状态，Worker 需要结合当前版本判断意见是否仍适用。GitLab 跟踪讨论、变更请求及当前 head 的失败流水线。
+- 旧版已经成功读取的 Gerrit Task 继续使用原 REST 通道，以保留评论身份和处理回执。新任务若保留了显式的 HTTP 凭据且未指定 SSH 别名，也沿用 REST。REST 的公开项目可匿名读取，私有项目需要宿主的 `SUPER_BOT_GERRIT_USER` 和 `SUPER_BOT_GERRIT_TOKEN`。已绑定的读取通道会随 Task 保存。
+- Worker 代表固定账号发言时，可设置 `SUPER_BOT_GITLAB_REVIEW_ACCOUNT_ID` 或 `SUPER_BOT_GERRIT_REVIEW_ACCOUNT_ID` 排除自己的回复；Gerrit SSH 只提供用户名时可设置 `SUPER_BOT_GERRIT_REVIEW_USERNAME`。外部写入沿用 Worker 工具和本次授权。
+
+合入后以确认的提交或 patchset 验收，关闭或 abandoned 会记录目标未达成。[方案和验收](specs/changes/2026-11-review-followup/README.md)
 
 ## 聊天旁工作视图
 
@@ -401,7 +416,7 @@ npm run restore:ledger -- /absolute/path/backup.sqlite /absolute/path/new-super-
 
 如果只有 tgz，先解包，然后用 `node /absolute/path/package/scripts/restore-ledger.mjs /absolute/path/backup.sqlite /absolute/path/new-super-bot-data` 调用包内脚本。
 
-恢复脚本检查完整性和 schema，拒绝覆盖现有目录。恢复后的未完成任务全部暂停并产生待核对事项，旧管理通知不自动重放；备份之后真实文件或会话可能已经变化，需要逐项核对。原账本与备份不会被修改。当前 schema 为 17，恢复脚本接受 schema 6～17 的备份。schema 17 保存持续跟进评审的目标、快照及待处理批次，schema 16 保存跨 Task 的项目委托。schema 15 保存正式 GitLab 作业的授权、对象和执行认领。schema 14 保存阶段回执和外部等待条件。旧账本在新宿主首次打开时事务升级。schema 12 增加飞书群绑定、建群请求记录和入站消息去重凭据。schema 11 移除执行记录的目录唯一约束，保留已占用的 Worker 名额。schema 10 增加按成果版本保存的附件副本，历史成果继续以原记录为准。schema 9 新增 Run 的原进程轮次/事件坐标与后台收敛证据；旧 Run 不补造证据，未完成且证据不足时仍保留资源待核对。其他版本会拒绝，需先使用对应版本处理。升级前应先备份；旧插件不能打开已升级账本。回退时停止宿主，使用旧版插件、对应旧版恢复脚本和升级前的备份恢复到新目录，不能覆盖或降级当前数据库。
+恢复脚本检查完整性和 schema，拒绝覆盖现有目录。恢复后的未完成任务全部暂停并产生待核对事项，旧管理通知不自动重放；备份之后真实文件或会话可能已经变化，需要逐项核对。原账本与备份不会被修改。当前 schema 为 18，恢复脚本接受 schema 6～18 的备份。schema 18 保存评审最近活动与闲置停查时间。schema 17 保存持续跟进评审的目标、快照及待处理批次，schema 16 保存跨 Task 的项目委托。schema 15 保存正式 GitLab 作业的授权、对象和执行认领。schema 14 保存阶段回执和外部等待条件。旧账本在新宿主首次打开时事务升级。schema 12 增加飞书群绑定、建群请求记录和入站消息去重凭据。schema 11 移除执行记录的目录唯一约束，保留已占用的 Worker 名额。schema 10 增加按成果版本保存的附件副本，历史成果继续以原记录为准。schema 9 新增 Run 的原进程轮次/事件坐标与后台收敛证据；旧 Run 不补造证据，未完成且证据不足时仍保留资源待核对。其他版本会拒绝，需先使用对应版本处理。升级前应先备份；旧插件不能打开已升级账本。回退时停止宿主，使用旧版插件、对应旧版恢复脚本和升级前的备份恢复到新目录，不能覆盖或降级当前数据库。
 
 脚本完成后、启动前，将对应备份的 `memory/` 放入新数据目录，保留各 Bot ID 和原有私有权限。SQLite 恢复会带回历史任务约定快照及已保存的附件，但不会从快照重建 Markdown 默认约定和决策笔记。启动时设置 `SUPER_BOT_DATA_DIR=/absolute/path/new-super-bot-data`，或设置优先级更高的插件 `dataDir`。继续使用原 DSH home，或先恢复对应会话与旧成果所需的原文件。切回原账本时，停止宿主并撤销该设置。每组会话和成果由一个宿主运行。
 

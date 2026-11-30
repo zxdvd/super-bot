@@ -41,7 +41,7 @@ import {
   type ManagerProblem,
 } from './store/delivery.ts';
 import { parseReviewUrl, reviewUrlInText } from './review-source.ts';
-import { ReviewWatches } from './store/review-watches.ts';
+import { ReviewWatches, type ReviewPollingPolicy } from './store/review-watches.ts';
 import { openLedger } from './store/schema.ts';
 import { currentLateJobSql } from './store/late-job.ts';
 import { readCommandReceipt, runCommand, writeTransaction } from './store/transactions.ts';
@@ -221,10 +221,11 @@ export class Store {
   constructor(
     path: string,
     readonly memory?: BotMemory,
+    reviewPolicy?: ReviewPollingPolicy,
   ) {
     this.db = openLedger(path);
     this.mandates = new Mandates(this);
-    this.reviewWatches = new ReviewWatches(this);
+    this.reviewWatches = new ReviewWatches(this, reviewPolicy);
     freezeHistoricalDeliveries(this.db);
   }
   registerFeishuDeliveryCapture(capture: (botId: string, resultId: string) => void): () => void {

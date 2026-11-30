@@ -4,7 +4,10 @@ import { parseReviewUrl, readReview, reviewUrlInText } from '../src/review-sourc
 import { gitLabHttp, type GitLabReply } from '../src/gitlab-client.ts';
 
 const gitlab = parseReviewUrl('https://lab.example/team/sub/app/-/merge_requests/14');
-const gerrit = parseReviewUrl('https://cr.example/c/team/app/+/37');
+const gerrit = {
+  ...parseReviewUrl('https://cr.example/c/team/app/+/37'),
+  gerritTransport: 'rest' as const,
+};
 const config = { gitLabObserverOrigin: gitlab.origin, gerritObserverOrigin: gerrit.origin };
 const head = 'a'.repeat(40);
 const nextHead = 'b'.repeat(40);
@@ -349,4 +352,100 @@ test('readers use read-only bounded requests and expose GitLab pagination header
     nextPage: '2',
     link: '<more>; rel="next"',
   });
+});
+
+test('SSH uses one scoped noninteractive query; handles votes, old published comments and missing resolution', async (t) => {
+  withEnv(t, 'SUPER_BOT_GERRIT_REVIEW_USERNAME', 'worker');
+  const target = parseReviewUrl(gerrit.url);
+  const reviewer = { username: 'dev', accountId: 12 },
+    changeMessage = { reviewer, message: 'Patch Set 3: Code-Review-1', timestamp: 20 };
+  const inline = { file: 'api.md', line: 4, reviewer, message: 'document the flag' };
+  const row = {
+    number: 37,
+    url: target.url,
+    project: target.project,
+    status: 'NEW',
+    lastUpdated: 90,
+    currentPatchSet: {
+      number: 3,
+      revision: head,
+      approvals: [{ type: 'Code-Review', value: '-1', by: reviewer }],
+    },
+    patchSets: [
+      { number: 3, revision: head },
+      {
+        number: 2,
+        revision: nextHead,
+        comments: [inline, { ...inline, reviewer: { username: 'worker' } }],
+      },
+    ],
+    comments: [changeMessage, { ...changeMessage, message: 'One more check' }],
+    submitRecords: [{ status: 'NOT_READY', labels: [{ label: 'Code-Review', status: 'REJECT' }] }],
+  };
+  const stats = { type: 'stats', rowCount: 1, moreChanges: false };
+  const read = (record: unknown, trail: unknown = stats, alias = 'review-work') =>
+    readReview(target, { ...config, gerritSshHost: alias }, signal, {
+      ssh: async (args) => {
+        assert.ok(args.includes('BatchMode=yes') && args.includes('StrictHostKeyChecking=yes'));
+        assert.deepEqual(args.slice(args.indexOf(alias)), [
+          alias,
+          'gerrit',
+          'query',
+          '--format=JSON',
+          '--current-patch-set',
+          '--patch-sets',
+          '--comments',
+          '--submit-records',
+          '--',
+          'change:37',
+        ]);
+        return [record, trail].map((x) => JSON.stringify(x)).join('\n') + '\n';
+      },
+    });
+  const baseline = await read(row);
+  assert.equal(baseline.gerritTransport, 'ssh');
+  assert.equal(baseline.activityStamp, '90');
+  assert.equal(Object.keys(baseline.facts).length, 3);
+  assert.match(baseline.facts['vote:Code-Review:12'], /Code-Review -1/);
+  assert.match(Object.values(baseline.facts).join('\n'), /resolution unknown.*patchset 2 api.md:4/);
+  assert.equal(baseline.submitRequirements?.['record 1 / Code-Review'], 'REJECT');
+  assert.deepEqual(await read({ ...row, patchSets: [...row.patchSets].reverse() }), baseline);
+  assert.equal((await read({ ...row, status: 'MERGED' })).state, 'merged');
+  assert.deepEqual(await read({ ...row, url: target.origin + '/37' }), baseline);
+  await assert.rejects(read({ ...row, url: 'https://wrong.invalid/37' }));
+  await assert.rejects(read({ ...row, url: undefined, status: 'MERGED' }));
+  const notes = [
+    { ...inline, id: 'first-uuid' },
+    { ...inline, id: 'another-uuid' },
+  ];
+  const distinct = await read({
+    ...row,
+    patchSets: [row.patchSets[0], { ...row.patchSets[1], comments: notes }],
+  });
+  assert.ok(distinct.facts['comment:first-uuid'] && distinct.facts['comment:another-uuid']);
+  assert.deepEqual(
+    await read({
+      ...row,
+      comments: [
+        ...row.comments,
+        { ...changeMessage, message: 'Uploaded patch set 3.' },
+        { ...changeMessage, message: 'Patch Set 1: Verified-1\n\nBuild Failed for patchset 1' },
+      ],
+    }),
+    baseline,
+  );
+  await assert.rejects(read({ ...row, project: 'other/project' }));
+  await assert.rejects(read(row, { ...stats, moreChanges: true }));
+  await assert.rejects(read({ ...row, patchSets: [] }));
+  await assert.rejects(read(row, stats, '-oProxyCommand=bogus'), { code: 'review-ssh-host' });
+  let called = false;
+  await assert.rejects(
+    readReview(target, { ...config, gerritObserverOrigin: 'https://other.example' }, signal, {
+      ssh: async () => {
+        called = true;
+        return '';
+      },
+    }),
+  );
+  assert.equal(called, false);
 });

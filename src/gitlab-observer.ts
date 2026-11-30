@@ -1,3 +1,4 @@
+import type { RuntimeOptions } from './runtime.ts';
 import { readReview } from './review-source.ts';
 import type { MandateObservation } from './mandate.ts';
 import type { Store } from './store.ts';
@@ -129,7 +130,7 @@ export function startStageObservation(
     Partial<Pick<Store, 'mandates' | 'reviewWatches'>>,
   configuredOrigin: string | undefined,
   read?: (due: DueStage, signal: AbortSignal) => Promise<StageObservation>,
-  gerritObserverOrigin?: string,
+  reviewConfig: Pick<RuntimeOptions, 'gerritObserverOrigin' | 'gerritSshHost'> = {},
 ) {
   const origin = gitLabObservationOrigin(configuredOrigin),
     stop = new AbortController();
@@ -145,7 +146,7 @@ export function startStageObservation(
           try {
             const snapshot = await readReview(
               due.target,
-              { gitLabObserverOrigin: configuredOrigin, gerritObserverOrigin },
+              { gitLabObserverOrigin: configuredOrigin, ...reviewConfig },
               AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
             );
             if (!signal.aborted) store.reviewWatches!.observe(due, snapshot);

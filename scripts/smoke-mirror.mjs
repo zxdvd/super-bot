@@ -137,6 +137,8 @@ async function patch(
     fullAccess = false,
     gitLabObserverOrigin,
     gerritObserverOrigin,
+    gerritSshHost,
+    reviewPollSeconds,
     allowedRoots,
   } = {},
 ) {
@@ -155,6 +157,8 @@ async function patch(
           managerWakesPerHour,
           gitLabObserverOrigin,
           gerritObserverOrigin,
+          gerritSshHost,
+          reviewPollSeconds,
           allowedRoots,
           ...(paired ? { mirrorDir } : {}),
         },
@@ -176,8 +180,6 @@ async function launch(
     PATH: path,
     ...(testCa && { NODE_EXTRA_CA_CERTS: testCa }),
     ...(reviewFixture && {
-      SUPER_BOT_GERRIT_USER: 'fixture-worker',
-      SUPER_BOT_GERRIT_TOKEN: 'local-fixture',
       SUPER_BOT_GITLAB_REVIEW_ACCOUNT_ID: '77',
       SUPER_BOT_GERRIT_REVIEW_ACCOUNT_ID: '77',
     }),

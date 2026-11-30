@@ -12,7 +12,6 @@ const head2 = '2'.repeat(40);
 const mergedCommit = 'c'.repeat(40);
 const project = 'fixture/docs';
 const mrPath = '/api/v4/projects/fixture/docs/merge_requests/42';
-const crPath = '/a/changes/fixture/docs~43';
 
 const note = (id, body, author = 11) => ({
   id,
@@ -56,16 +55,35 @@ async function fixture(base) {
     head_pipeline: null,
   };
   const cr = {
-    status: 'NEW',
-    updated: '2026-11-30 00:00:00.000000000',
+    url: '',
+    number: 43,
     project,
-    _number: 43,
-    current_revision: head1,
-    revisions: { [head1]: { _number: 2 } },
-    submit_requirements: [{ name: 'Code-Review', status: 'UNSATISFIED' }],
-    labels: { 'Code-Review': { all: [{ _account_id: 13, name: 'Reviewer', value: -1 }] } },
-    messages: [],
+    status: 'NEW',
+    lastUpdated: 200,
+    currentPatchSet: {
+      number: 2,
+      revision: head1,
+      approvals: [
+        { type: 'Code-Review', value: '-1', by: { accountId: 13, username: 'Reviewer' } },
+      ],
+    },
+    patchSets: [{ number: 2, revision: head1 }],
+    submitRecords: [{ status: 'NOT_READY', labels: [{ label: 'Code-Review', status: 'NEED' }] }],
   };
+  const sshDir = join(base, 'gerrit-fixture');
+  await mkdir(sshDir);
+  await writeFile(
+    join(sshDir, 'ssh'),
+    `#!/usr/bin/env node
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+const args=process.argv.slice(2);
+assert.deepEqual(args.slice(args.indexOf('--')+1),['fixture-review','gerrit','query','--format=JSON','--current-patch-set','--patch-sets','--comments','--submit-records','--','change:43']);
+console.log(readFileSync(new URL('./change.json',import.meta.url),'utf8'));
+console.log(JSON.stringify({type:'stats',rowCount:1,moreChanges:false}));
+`,
+    { mode: 0o700 },
+  );
   const threads = [];
   const counts = { writes: 0, lostReadbacks: 0 };
   let failReadback = false;
@@ -93,15 +111,6 @@ async function fixture(base) {
           }
           return json(first);
         }
-        if (path.startsWith(crPath + '/')) {
-          if (
-            req.headers.authorization !==
-            'Basic ' + Buffer.from('fixture-worker:local-fixture').toString('base64')
-          )
-            return res.writeHead(401).end();
-          if (path === crPath + '/detail') return json(cr, ")]}'\n");
-          if (path === crPath + '/comments') return json({}, ")]}'\n");
-        }
       } else if (
         req.method === 'POST' &&
         first &&
@@ -123,8 +132,9 @@ async function fixture(base) {
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const origin = 'https://127.0.0.1:' + server.address().port;
+  cr.url = origin + '/c/' + project + '/+/43';
   mr.web_url = origin + '/' + project + '/-/merge_requests/42';
-  return { cert, origin, server, mr, cr, threads, counts };
+  return { cert, origin, server, mr, cr, threads, counts, sshDir };
 }
 
 export async function smokeReviewWatch({
@@ -140,7 +150,14 @@ export async function smokeReviewWatch({
 }) {
   const f = await fixture(base);
   const roots = join(data, 'fixture-repos');
-  const start = (generation) => launch('web', generation, { testCa: f.cert, reviewFixture: true });
+  const start = async (generation) => {
+    await writeFile(join(f.sshDir, 'change.json'), JSON.stringify(f.cr));
+    return launch('web', generation, {
+      path: f.sshDir + ':' + process.env.PATH,
+      testCa: f.cert,
+      reviewFixture: true,
+    });
+  };
   let host, bot, last;
   const runs = (s) => s.events.filter((e) => e.kind === 'run.queued').length;
   const tasks = () => call(host, 'task.list', { botId: bot.id });
@@ -202,6 +219,8 @@ export async function smokeReviewWatch({
       managerWakesPerHour: 100,
       gitLabObserverOrigin: f.origin,
       gerritObserverOrigin: f.origin,
+      gerritSshHost: 'fixture-review',
+      reviewPollSeconds: 8,
     });
     host = await start('intake');
     bot = await makeBot(host, '持续跟进原始评审');
