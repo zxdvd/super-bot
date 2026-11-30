@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm';
-import { configureRole } from '../../src/runtime.ts';
+import { configureRole, runtimeLimits } from '../../src/runtime.ts';
 import { Config } from '../../src/index.ts';
 
 test('fresh profiles can omit role overrides but incomplete model selections fail', () => {
@@ -18,6 +18,13 @@ test('fresh profiles can omit role overrides but incomplete model selections fai
     provider: 'test',
     model: 'sol',
   });
+});
+
+test('a legacy Manager deadline in profile config has no effect on runtime limits', () => {
+  assert.equal('managerTurnMinutes' in Config({}), false);
+  const legacy = { managerTurnMinutes: 1, managerWakesPerHour: 7, managerConcurrentWakes: 3 };
+  assert.doesNotThrow(() => Config(legacy));
+  assert.deepEqual(runtimeLimits(legacy), { managerWakesPerHour: 7, managerConcurrentWakes: 3 });
 });
 
 test('full roles select independent models and the complete native permission preset', () => {

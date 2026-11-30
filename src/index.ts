@@ -151,10 +151,6 @@ export const Config = Schema.object({
     .default(20)
     .description('每个 Bot 每小时自动唤醒上限；达到后记录问题并暂停自动唤醒'),
   managerConcurrentWakes: Schema.natural().min(1).default(2).description('同时自动唤醒的 Bot 数'),
-  managerTurnMinutes: Schema.natural()
-    .min(1)
-    .default(5)
-    .description('单次自动 Bot 轮次上限（分钟）'),
   managerModel: roleModel,
   workerModel: roleModel,
 });

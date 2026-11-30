@@ -1,5 +1,10 @@
 import { reviewAnswer, reviewFixtureBatch, reviewQuestion } from './review-host-fixture.ts';
 import { fixtureCharter, fixtureDecision } from './mandate-host-fixture.ts';
+import {
+  completionTarget,
+  completionText,
+  completionReceipt,
+} from './manager-completion-fixture.ts';
 /** Deterministic adapter inside the real, isolated DSH host. Never shipped in lib/. */
 import type { Context } from '@deepseek-ai/cordis';
 import {
@@ -218,6 +223,7 @@ class ProbeAdapter extends LlmAdapter {
   readyWithJob = new Set<string>();
   scopedAttempts = new Map<string, number>();
   managerAttempts = new Map<string, Record<string, unknown>[]>();
+  completionCheckpoints = new Map<string, string>();
   heldManagerInputs = new Set<string>();
   reliabilityHeld = new Set<string>();
   stalled = new Map<string, { release: () => void; signal?: AbortSignal }>();
@@ -445,16 +451,28 @@ class ProbeAdapter extends LlmAdapter {
           'Synthetic missing credential; no provider request was made',
           'MISSING_CREDENTIAL',
         );
-      if (value?.task?.goal === 'MANAGER_TIME_PROBE') {
-        await new Promise<void>((resolve) => {
-          if (options.signal?.aborted) resolve();
-          else options.signal?.addEventListener('abort', () => resolve(), { once: true });
-        });
-        options.signal?.throwIfAborted();
-      }
       const recoveryNotice =
         trigger?.source?.kind === 'super-bot-manager' && text.includes('Call inspect-recovery');
       const currentTask = value?.task;
+      const completion = completionTarget(currentTask?.goal);
+      if (
+        completion &&
+        (value?.result || prior?.action === 'review') &&
+        options.sessionId &&
+        this.completionCheckpoints.get(options.sessionId) === prior?.action
+      ) {
+        this.completionCheckpoints.delete(options.sessionId);
+        const signal = options.signal;
+        let release!: () => void;
+        await new Promise<void>((resolve) => {
+          release = resolve;
+          this.stalled.set(options.sessionId!, { release, signal });
+          signal?.addEventListener('abort', release, { once: true });
+        });
+        signal?.removeEventListener('abort', release);
+        this.stalled.delete(options.sessionId);
+        signal?.throwIfAborted();
+      }
       const recoveryTask =
         recoveryNotice &&
         currentTask &&
@@ -859,6 +877,13 @@ class ProbeAdapter extends LlmAdapter {
             scope: '只在本地整理名单',
             acceptance: '原名单有 26 项，交付实际文件',
           };
+        else if (trigger?.source?.kind === 'user' && completionTarget(text))
+          plan = {
+            action: 'create',
+            goal: text,
+            scope: '仅对本机隔离服务提交一次合成发布，再读回同一个对象。',
+            acceptance: '核对保存的回读结果，在原聊天报告已发布对象。',
+          };
         else if (trigger?.source?.kind === 'user' && text === stoppableGoal)
           plan = {
             action: 'create',
@@ -1045,7 +1070,12 @@ class ProbeAdapter extends LlmAdapter {
           !value.task.managerReviewed
         ) {
           let acceptNote = '已通过 detail 读取文件内容：含标题、两项事实，并有回读记录。';
-          if (value.task.goal === 'REVIEW_WATCH_GITLAB') {
+          if (completion) {
+            const receipt = completionReceipt(completion.label);
+            assert.equal(value.result.checks, receipt);
+            assert.equal(value.files[0].text, receipt + '\n');
+            acceptNote = '已核对保存的发布回执 ' + receipt;
+          } else if (value.task.goal === 'REVIEW_WATCH_GITLAB') {
             const batch = JSON.parse(value.files[0].text);
             assert.equal(batch.state, 'merged');
             assert.ok(batch.commit && value.result.checks.includes(batch.commit));
@@ -1078,6 +1108,23 @@ class ProbeAdapter extends LlmAdapter {
           text: '已写入并回读合成事实，待你确认。',
         };
       }
+      if (
+        completion &&
+        successfulTool &&
+        (prior?.action === 'review' ||
+          (prior?.action === 'detail' &&
+            value?.result &&
+            value.chatDelivery?.state !== 'delivered' &&
+            currentTask.managerReviewed)) &&
+        currentTask.controlMode === 'auto' &&
+        currentTask.lifecycle !== 'cancelled'
+      )
+        plan = {
+          action: 'deliver',
+          taskId: currentTask.id,
+          resultId: prior?.action === 'review' ? prior.resultId : value?.result.id,
+          text: completionText(completion.label),
+        };
       if (
         prior?.action === 'review' &&
         [artifactGoal, artifactPortProbeGoal, artifactDocumentPrimaryGoal].includes(
@@ -1407,6 +1454,30 @@ class ProbeAdapter extends LlmAdapter {
       const calls = later.flatMap((m) =>
         m.content.filter((b) => b.type === 'tool-call').map((b) => b.name),
       );
+      const completion = completionTarget(goal);
+      if (completion) {
+        const url = `http://127.0.0.1:${completion.port}/publication/${completion.label}`;
+        if (!calls.includes('bash')) {
+          yield* probeTool('bash', {
+            description: '提交一次本机合成发布并回读确切回执',
+            command: `curl -fsS --max-time 5 -X POST '${url}' && curl -fsS --max-time 5 '${url}' | tee receipt.txt`,
+          });
+        } else if (!calls.includes('super_bot_report')) {
+          const reply = later.find((message) => message.role === 'tool');
+          assert.ok(
+            reply?.role === 'tool' &&
+              !reply.isError &&
+              messageText(reply).includes(completionReceipt(completion.label)),
+          );
+          yield* probeTool('super_bot_report', {
+            kind: 'ready',
+            files: [join(cwd, 'receipt.txt')],
+            summary: completionText(completion.label),
+            checks: completionReceipt(completion.label),
+          });
+        } else yield* probeText('合成发布及回读完成。');
+        return;
+      }
       if (goal.startsWith('REVIEW_WATCH_')) {
         const batch = reviewFixtureBatch(body);
         const file = join(cwd, runId + '.json');
@@ -2074,16 +2145,17 @@ export function apply(ctx: Context) {
     throw new Error('Probe requires the dedicated Super Bot test home');
   const adapter = new ProbeAdapter();
   const scopedCalls = new Map<string, number>();
-  const crashArms = new Map<string, string>(),
+  const crashAtDurableEndAfter = new Map<string, number>(),
     crashHeld = new Set<string>();
   // Test-only barrier: the persistence listener still flushes in parallel, but
   // the adapter's awaited flush cannot return before this process is killed.
   ctx.on('session/flush', async (session) => {
+    const armedAt = crashAtDurableEndAfter.get(session.id);
     if (
-      crashArms.get(session.id) === 'end-durable' &&
+      armedAt !== undefined &&
       session
         .snapshotEvents()
-        .some((e) => e.type === 'turn/end' && e.data.reason.kind === 'completed')
+        .some((e) => e.seq > armedAt && e.type === 'turn/end' && e.data.reason.kind === 'completed')
     ) {
       crashHeld.add(session.id);
       await new Promise<void>(() => {});
@@ -2663,7 +2735,11 @@ export function apply(ctx: Context) {
             assert.equal(agent.model.current()?.provider, provider);
             if (body.action === 'arm-crash') {
               assert.ok(body.text);
-              crashArms.set(agent.id, body.text);
+              if (body.text === 'end-durable')
+                crashAtDurableEndAfter.set(
+                  agent.id,
+                  agent.session.snapshotEvents().at(-1)?.seq ?? -1,
+                );
               if (body.text === 'ready-before-end')
                 agent.ctx.on('agent/turn-stopping', async () => {
                   crashHeld.add(agent.id);
@@ -2741,6 +2817,11 @@ export function apply(ctx: Context) {
           if (body.action === 'release-stalled-model') {
             assert.ok(body.sessionId);
             adapter.stalled.get(body.sessionId)?.release();
+            return Response.json({ ok: true });
+          }
+          if (body.action === 'arm-completion-checkpoint') {
+            assert.ok(body.sessionId && ['detail', 'review'].includes(body.text ?? ''));
+            adapter.completionCheckpoints.set(body.sessionId, body.text!);
             return Response.json({ ok: true });
           }
           if (body.action === 'create-attach-session') {
@@ -2972,13 +3053,27 @@ export function apply(ctx: Context) {
                 .filter((name) => ['super_bot_report', 'super_bot_manage'].includes(name)),
             });
           }
-          if (body.action === 'select-test-model' || body.action === 'native-prompt') {
+          if (
+            body.action === 'select-test-model' ||
+            body.action === 'native-prompt' ||
+            body.action === 'native-cancel'
+          ) {
             assert.ok(body.sessionId);
             const resolved = await ctx.sessionController.resolveAgent(SessionId(body.sessionId));
             assert.ok('agent' in resolved);
             assert.ok(
               resolved.agent.session.header.cwd?.startsWith(join(home!, 'super-bot') + '/'),
             );
+            if (body.action === 'native-cancel') {
+              assert.equal(resolved.agent.model.current()?.provider, provider);
+              assert.equal(
+                ctx.sessionController.cancel({ sessionId: resolved.agent.id }).accepted,
+                true,
+              );
+              adapter.stalled.get(resolved.agent.id)?.release();
+              await bounded(resolved.agent.whenIdle(), 'native cancellation');
+              return Response.json({ ok: true });
+            }
             if (body.action === 'native-prompt') {
               assert.equal(resolved.agent.model.current()?.provider, provider);
               assert.ok(body.text && body.text.length <= 500);

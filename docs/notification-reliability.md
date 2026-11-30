@@ -10,8 +10,9 @@
 - claim 在调用原生 followup **之前**原子保存 messageId/messageJson 并增加尝试次数。之后的 throw、崩溃或回执不明统一按可能已入队处理，绝不当作入队前失败重新发送。unknown/handled/superseded/blocked 的旧自动排队项在 Agent 恢复/idle 附加权限时精确隔离，不动人工或其他通知输入。
 - unknown / legacy entered：恢复只读持久日志，不 resolveAgent，不从空 Inbox/Job 列表推断完成。仅精确 messageId + botId + managerId + eventId、连续持久事件、不跨轮的最终可见自然停止回复 + completed end 才闭合为 done。错误、重复输入、错来源、断序、缺 end 都不补成功。只读核对最多 3 次（30/60 秒退避），每批最多 10 条、共用一次日志读取；达到上限转/保留 unknown，显示核对说明，不再自动读取或唤醒。
 - 原生日志读取限制为 100000 事件；可得元数据超过 32 MiB 时也拒绝自动核对。请求给后端 5 秒取消信号；后端需配合取消，不把超时当完成证明。实时 turn/end 兼容核对最多处理最近 50 条通知。新持久的原生结束事件仍可提供新证据，不通过定时器无限重试。
+- 新成果在 Worker 结束时记录确切的 Result。验收中断时核对原生轮次和当前成果，尚缺决定时只续验收，已有决定时只补交付。已保存的最终回复沿用原消息。详见 [REQ-011](../specs/changes/2026-11-chat-task-continuity/req-011.md)。
 - 一般管理通知可能执行过工具，缺回复时不重跑。**仅补交付**继续沿用原有最多 3 次唤醒、30/60 秒退避：只有本次输入所属轮次持久结束且未发现有效交付，才允许下一次只读/交付尝试；不重审、不派 Worker、不接受成果。显式 deliver 的事务回执及原有链接识别兼容逻辑保留。
-- 自动管理轮次结束时解除其自己的超时；whenIdle 跟随人工下一轮也不允许旧定时器取消人工输入。未改 Full Access 权限、原有审查/自动返工上限或人类验收边界。
+- 自动管理通过原生轮次结束事件核对本轮的回执，并在会话空闲后释放自动唤醒的并发名额。单次后台请求使用各自的超时。
 
 ## 诊断与人工处理（无新 UI）
 
@@ -35,7 +36,7 @@
 
 ## 验证
 
-`npm run check`：87 单元 + 179 适配测试，共 266，含 types、行长、build。增加 19 项通知回归，涵盖持久预就绪、错误预算、小时上限、unknown 完整/缺失/错 ID/错来源/重复/跨轮/断序/漏回复、禁用、暂停、超时续轮、旧 entered 读失败、超大日志、批次边界、legacy pending 入队迹象及 handled/旧会话潜伏输入；保留既有 3 次补交付/显式 deliver 测试。
+`npm run check`：87 单元 + 179 适配测试，共 266，含 types、行长、build。增加 19 项通知回归，涵盖持久预就绪、错误预算、小时上限、unknown 完整/缺失/错 ID/错来源/重复/跨轮/断序/漏回复、禁用、暂停、人工续轮、旧 entered 读失败、超大日志、批次边界、legacy pending 入队迹象及 handled/旧会话潜伏输入；保留既有 3 次补交付/显式 deliver 测试。
 
 `npm run smoke:notifications` 与 `SUPER_BOT_TEST_FULL_ACCESS=true npm run smoke:notifications` 均自建 `.runtime/reliability-notify-*` 下的独立 HOME、DSH_HOME、profile、账本、工作目录及无网络提供方，端口随机。真实 Manager adapter、Agent Inbox/driver、原生工具边界与持久化参与；无真实模型凭证或费用，只停止自己启动的子进程。
 

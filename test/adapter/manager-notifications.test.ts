@@ -835,7 +835,7 @@ test('paused task remains pending until explicit resume, without claim or model 
   }
 });
 
-test('the old notification deadline cannot cancel a human follow-up on the same native driver', async (t) => {
+test('notification completion leaves a queued human follow-up running on the same driver', async (t) => {
   const f = fixture(t);
   try {
     f.ready();
@@ -853,6 +853,7 @@ test('the old notification deadline cannot cancel a human follow-up on the same 
       'append',
     );
     await f.pulse(301000);
+    assert.equal(f.agent.status, 'running');
     assert.equal(f.counts().cancels, 0);
     assert.equal(f.messages.length, 1);
     assert.equal(f.row().state, 'done');

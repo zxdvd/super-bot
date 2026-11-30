@@ -20,8 +20,6 @@ export interface RuntimeOptions extends WorkdirConfig {
   managerWakesPerHour?: number;
   /** Bots woken at the same time (default 2). */
   managerConcurrentWakes?: number;
-  /** Hard limit for one automatic Bot turn, in minutes (default 5). */
-  managerTurnMinutes?: number;
 }
 const positive = (value: unknown, fallback: number) =>
   typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : fallback;
@@ -29,7 +27,6 @@ export function runtimeLimits(options: RuntimeOptions) {
   return {
     managerWakesPerHour: positive(options.managerWakesPerHour, 20),
     managerConcurrentWakes: positive(options.managerConcurrentWakes, 2),
-    managerTurnMinutes: positive(options.managerTurnMinutes, 5),
   };
 }
 export function fullAccessEnabled(options: RuntimeOptions): boolean {

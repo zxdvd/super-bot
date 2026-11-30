@@ -235,11 +235,11 @@ export class Mandates {
     if (!task.mandateId) return;
     if (!this.dispatchable(task)) throw stale();
   }
-  dispatchable(task: Task) {
+  dispatchable(task: Task, allowCompleted = false) {
     if (!task.mandateId) return true;
     const r = this.row(task.botId, task.mandateId);
     return (
-      r.state === 'active' &&
+      (r.state === 'active' || (allowCompleted && r.state === 'completed')) &&
       !this.db
         .prepare(
           "SELECT 1 FROM mandate_decisions d JOIN json_each(d.decision,'$.evidence') e JOIN mandate_items i ON i.id=e.value WHERE d.objectId=? AND i.kind='wait' AND i.state IN ('open','superseded')",

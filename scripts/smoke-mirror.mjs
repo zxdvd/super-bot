@@ -27,6 +27,7 @@ const base = resolve(
   process.argv[2] ?? join(root, '.runtime', `mirror-${randomUUID().slice(0, 8)}`),
 );
 assert.ok(base.startsWith(join(root, '.runtime') + '/'));
+await mkdir(join(root, '.runtime'), { recursive: true });
 await mkdir(base, { mode: 0o700 });
 assert.equal(await realpath(base), base);
 const cli =
@@ -251,10 +252,11 @@ async function stop(role, abrupt = false) {
   const timer = setTimeout(() => {
     if (!state.exited) state.child.kill('SIGKILL');
   }, 5000);
-  await state.exit;
+  const outcome = await state.exit;
   clearTimeout(timer);
   await state.log.close();
   children.delete(role);
+  return outcome;
 }
 
 async function wait(query, label, attempts = 200) {
@@ -547,7 +549,20 @@ async function restrictedTransport(role, taskId) {
 
 const files = {};
 try {
-  if (process.env.SUPER_BOT_TEST_DISPATCH_HOST) {
+  if (process.env.SUPER_BOT_TEST_MANAGER_COMPLETION) {
+    const { smokeManagerCompletion } = await import('./smoke-manager-completion.mjs');
+    await smokeManagerCompletion({
+      base,
+      ledger,
+      configure,
+      launch,
+      stop,
+      call,
+      makeBot,
+      probe,
+      wait,
+    });
+  } else if (process.env.SUPER_BOT_TEST_DISPATCH_HOST) {
     const { smokeDispatchContinuity } = await import('./smoke-dispatch-continuity.mjs');
     await smokeDispatchContinuity({
       base,

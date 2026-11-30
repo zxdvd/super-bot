@@ -103,7 +103,7 @@ Node 用 fnm 管理时，可用 `fnm exec --using=24.21.0 npm run dev`，无需�
 
 每个 Bot 默认可以同时运行 5 个 Worker。可在该 Bot 的「工作 → 设置与维护 → Worker 并发」查看占用、修改上限，或留空保存以恢复默认。各 Bot 独立分配名额，同一宿主上的两个 Bot 默认可各运行 5 个 Worker。调低上限后，已运行的 Worker 继续执行，等本 Bot 有空余名额时再派发排队任务。旧配置中的宿主级 `maxRunningTasks` 可移除。
 
-Super Bot `config` 支持以下管理会话限额，均取正整数。`managerWakesPerHour`（每个 Bot 每小时自动唤醒，默认 20；达到后在状态里记录一次问题并保留通知，下一次成功唤醒后清除）、`managerConcurrentWakes`（同时唤醒的 Bot，默认 2）、`managerTurnMinutes`（单次自动 Bot 轮次上限，默认 5 分钟）。每份新成果最多自动补交付一次，files 模式的 40 步与 10 分钟上限为固定值。
+Super Bot `config` 支持两个管理会话限额，均取正整数。`managerWakesPerHour` 控制每个 Bot 每小时自动唤醒次数，默认 20。达到后保留通知并记录一次问题，下一次成功唤醒后清除。`managerConcurrentWakes` 控制同时自动唤醒的 Bot 数，默认 2。Super Bot 已取消自动管理整轮的时长上限，旧配置中的 `managerTurnMinutes` 可移除。每份新成果最多自动补交付一次，files 模式 Worker 的 40 步与 10 分钟上限为固定值。
 
 ## 从 Bot 对话管理已有任务
 
@@ -212,7 +212,7 @@ Bot 在 `super_bot_manage` 的 `create`/`dispatch` 中可传 `workdir`，按任�
 | `worktree` | 从 Git 仓库顶层的已提交 `base`（默认 `HEAD`）建 worktree，分支 `sb/<name>-<id8>`（或 `branch`） | `repo` |
 | `hook` | 运行配置的 `workdirHook.create`，读取 stdout 最后一行 `SB_WORKDIR=<dir>`（缺省为 hook cwd 下的 `<name>`） | 无 |
 
-所有路径解析 realpath 后必须位于 `allowedRoots` 内，且不能是 HOME、`/`、Super Bot 数据目录、`deniedPaths` 或 `.ssh`/`.aws`/`.env`/`*.pem` 等敏感位置；违反时返回 `workdir-rejected`，Bot 应换目录或询问用户。hook 的变量只通过环境变量传入（`SB_NAME`、`SB_TASK_ID`、`SB_WORKDIR`、`SB_ARG_<KEY>`，命令里的 `{name}`/`{args.x}` 会被替换为带引号的变量引用），参数名须在 `argNames` 中，值只允许字母数字和 `._/ -`；失败或超时（默认 300 秒，应小于 `managerTurnMinutes`）不重试，返回 `workdir-hook-failed` 并清理 hook 留下的空目录。同一请求重试不会重复运行 hook。
+所有路径解析 realpath 后必须位于 `allowedRoots` 内，且不能是 HOME、`/`、Super Bot 数据目录、`deniedPaths` 或 `.ssh`/`.aws`/`.env`/`*.pem` 等敏感位置；违反时返回 `workdir-rejected`，Bot 应换目录或询问用户。hook 的变量只通过环境变量传入（`SB_NAME`、`SB_TASK_ID`、`SB_WORKDIR`、`SB_ARG_<KEY>`，命令里的 `{name}`/`{args.x}` 会被替换为带引号的变量引用），参数名须在 `argNames` 中，值只允许字母数字和 `._/ -`。hook 失败或超时（默认 300 秒）时返回 `workdir-hook-failed` 并清理留下的空目录。同一请求重试不会重复运行 hook。
 
 清理默认手动（`workdirCleanup: manual`），任务结束后可在任务详情的“工作目录”卡片点“清理”。`existing` 目录由用户维护，含未提交改动的 worktree 会保留，hook 清理需配置 `remove`。`on-complete` 会在接受或取消后自动清理。已保存的成果附件仍可下载，旧成果若只有原路径，清理后需先恢复原文件。
 
@@ -385,7 +385,7 @@ SUPER_BOT_TEST_BOT_MEMORY=1 SUPER_BOT_TEST_BUILD_DIR="$PWD/.runtime/memory-build
 
 Bot 的 noWait 守卫拒绝常见 `sleep` 命令；bash 必须显式指定 `0 < timeoutMs <= 30000`，或 `run_in_background: true`（如同时给 timeoutMs，仍须不超过 30 秒）。所有 preset 都不依赖默认等待时间。`job_output` 默认读取快照；`wait: true` 必须显式给 `0 < timeout_ms <= 5000`。后台查询保留 job ID 后结束本轮，由原生事件通知；不要轮询或等待 Worker。job 工具用于自己的查询，Worker 控制仍走账本。仅补交付恢复期间仍禁止所有原生工具；撤销 Manager 身份后同样拒绝执行。
 
-文件预览每项最多 12,000 字节，验收仍校验完整文件哈希；超过预览范围的成果转人工检查全文，即使任务允许 Bot 验收。任务按 Bot 隔离；自动返工最多 2 次，要求第三次时暂停并转人判断。自动管理每 Bot 同时一轮、全局最多两轮；files 模式每轮最多 12 步、Full Access 模式最多 24 步；自动唤醒的轮次另限 5 分钟，每 Bot 最近一小时最多 20 次自动唤醒。进度报告不唤醒 Manager。
+文件预览每项最多 12,000 字节，验收仍校验完整文件哈希；超过预览范围的成果转人工检查全文，即使任务允许 Bot 验收。任务按 Bot 隔离；自动返工最多 2 次，要求第三次时暂停并转人判断。自动管理每 Bot 同时一轮，全局默认最多两轮，每 Bot 最近一小时默认最多自动唤醒 20 次。files 模式每轮最多 12 步，Full Access 模式最多 24 步。进度报告不唤醒 Manager。
 
 Bot 之间轮流获得自动管理机会；同一 Bot 的用户回答、人工返工和恢复通知优先。一个管理会话暂不可用不会挡住其他 Bot，错误会显示在工作台。通知在 Manager 未启用/创建中/未选模型时也先持久保存，不因暂未就绪而丢弃；不自动创建或重新启用管理会话。入队前错误最多 5 次指数退避（30/60/120/240 秒后再次尝试），到限 blocked；未选模型或忙碌保持 pending，最多每 30 秒重新检查。小时额度用尽则等待最早额度自然过期，不消耗消息尝试。通知回执不明时取消该轮并保留核对状态，不自动重发未知通知。
 

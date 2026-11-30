@@ -1,4 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis';
+import { lastAssistantStreamChunk } from '@deepseek-ai/dsh-llm';
 import type { Session, SessionEvent, SessionStore } from '@deepseek-ai/dsh-session';
 import { SessionId } from '@deepseek-ai/dsh-session/types';
 import { finalAssistantText } from './dsh-chat-events.ts';
@@ -18,11 +19,21 @@ function visibleModelText(event: SessionEvent<'assistant/message'>): boolean {
   );
 }
 
+function canBeHandoff(event: SessionEvent<'assistant/message'>): boolean {
+  const { message, stream, interrupted } = event.data;
+  return (
+    interrupted === true ||
+    lastAssistantStreamChunk(stream, 'finish')?.reason.kind !== 'tool-calls' ||
+    !message.content.some((block) => block.type === 'tool-call')
+  );
+}
+
 /** Keep a single contiguous native turn, retaining only fields used by receipt reconciliation. */
 export class NotificationReceiptTurn {
   private events: SessionEvent[] = [];
   private assistant?: SessionEvent<'assistant/message'>;
   private visible?: SessionEvent<'assistant/message'>;
+  private possibleHandoff?: SessionEvent<'assistant/message'>;
   private next: number;
   private started = false;
   private invalid = false;
@@ -42,12 +53,15 @@ export class NotificationReceiptTurn {
     if (!this.started) return;
     if (event.type === 'assistant/message') {
       this.assistant = event;
-      if (visibleModelText(event)) this.visible = event;
+      if (visibleModelText(event)) {
+        this.visible = event;
+        if (canBeHandoff(event)) this.possibleHandoff = event;
+      }
     } else if (
       event.type === 'turn/start' ||
       event.type === 'turn/end' ||
       (event.type === 'tool/call' && event.data.name === 'super_bot_manage') ||
-      (event.type === 'user/message' && event.data.source.kind === 'super-bot-manager')
+      event.type === 'user/message'
     )
       this.events.push(event);
     if (event.type === 'turn/end') this.closed = true;
@@ -56,8 +70,8 @@ export class NotificationReceiptTurn {
   evidence(): readonly SessionEvent[] | undefined {
     if (this.invalid) return undefined;
     const events = [...this.events];
-    if (this.assistant) events.push(this.assistant);
-    if (this.visible && this.visible !== this.assistant) events.push(this.visible);
+    for (const assistant of new Set([this.assistant, this.visible, this.possibleHandoff]))
+      if (assistant) events.push(assistant);
     return events.sort((left, right) => left.seq - right.seq);
   }
 }
@@ -128,6 +142,7 @@ export function indexNotificationReceipts(
   const duplicateCalls = new Set<string>();
   const finals = new Map<number, SessionEvent<'assistant/message'>>();
   const visible = new Map<number, number>();
+  const possibleHandoff = new Map<number, number>();
   const ends = new Map<number, SessionEvent<'turn/end'>>();
   const starts = new Map<number, number>();
   const invalid = new Set<number>();
@@ -163,7 +178,10 @@ export function indexNotificationReceipts(
     }
     if (event.type === 'assistant/message') {
       const data = event.data;
-      if (turn === data.turn && visibleModelText(event)) visible.set(data.turn, event.seq);
+      if (turn === data.turn && visibleModelText(event)) {
+        visible.set(data.turn, event.seq);
+        if (canBeHandoff(event)) possibleHandoff.set(data.turn, event.seq);
+      }
       if (turn === data.turn && finalAssistantText(event)) finals.set(data.turn, event);
       else finals.delete(data.turn);
     }
@@ -182,5 +200,5 @@ export function indexNotificationReceipts(
   }
   for (const id of duplicateCalls) calls.delete(id);
   for (const [id, call] of calls) if (invalid.has(call.turn)) calls.delete(id);
-  return { inputs, calls, finals, ends, starts, visible };
+  return { inputs, calls, finals, ends, starts, visible, possibleHandoff };
 }

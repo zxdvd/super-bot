@@ -221,7 +221,7 @@ ELECTRON_RUN_AS_NODE=1 '/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSe
 
 - `smoke-manager-budget.mjs steps`：自动管理轮次模型恰好 12 步，随后停止；增加程序侧可见原因，工作台不再只在原生错误日志里得知预算耗尽。任务保持暂停，没有 Worker Run。
 - `smoke-manager-budget.mjs hourly`：实际 20 次自动唤醒后，其余 6 条通知保持 pending；等待期间模型调用不再增长。更换 Manager 后计数仍 20、新会话自动调用为 0、pending 变 7，不通过换会话绕过预算。
-- `smoke-manager-budget.mjs time-start/time-verify`：使用真实墙钟，300,877 ms 后自动轮次取消并回到 idle，5 分钟原因在面板可查询；暂停任务始终未派发。当前 5 分钟限制针对自动唤醒轮次，原生手动管理对话受 12 步限制但没有该自动轮次计时器。
+- 当时的 `smoke-manager-budget.mjs time-start/time-verify` 使用真实墙钟核对旧版 5 分钟上限。300,877 ms 后自动轮次取消并回到 idle，面板显示取消原因，暂停任务始终未派发。
 - 本次产品变更仅为 12 步原因的可见反馈；部署前 `npm run check` 36 项通过，独立 UI 第 20 轮复验中。
 
 

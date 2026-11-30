@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, writeFileSync, rmSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
+import type { SessionEvent } from '@deepseek-ai/dsh-session';
 import { Store } from '../../src/store.ts';
 import { Managers } from '../../src/manager.ts';
 import type { DshExecution } from '../../src/dsh.ts';
@@ -14,11 +15,14 @@ import type { MirrorDetail } from '../../src/mirror.ts';
 async function fixture(
   t: TestContext,
   fullAccess?: boolean,
-  extra: Record<string, unknown> = {},
+  {
+    reviewPolicy = 'human',
+    ...extra
+  }: Record<string, unknown> & { reviewPolicy?: 'bot' | 'human' } = {},
   fileName = 'result.md',
   nativeDelivery = true,
 ) {
-  t.mock.timers.enable({ apis: ['Date', 'setInterval'] });
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'] });
   const root = realpathSync(process.cwd());
   mkdirSync(join(root, '.runtime'), { recursive: true });
   const directory = mkdtempSync(join(root, '.runtime', 'delivery-adapter-'));
@@ -31,7 +35,7 @@ async function fixture(
     goal: 'Write facts',
     scope: 'Own files',
     acceptance: 'Read facts',
-    reviewPolicy: 'human',
+    reviewPolicy,
   });
   const b = store.beginBinding('binding', task.id, task.rowVersion, directory);
   store.confirmBinding(b.id, b.requestedSessionId);
@@ -252,7 +256,7 @@ async function fixture(
     const msg = agent.lastMessage;
     await emit('user/message', msg, 'append');
   };
-  const review = async (turn = 1) => {
+  const review = async (turn = 1, verdict: 'accept' | 'human' = 'human') => {
     await emit('tool/call', {
       turn,
       step: 0,
@@ -265,7 +269,7 @@ async function fixture(
       taskId: task.id,
       expectedRowVersion: store.getTask(task.id).rowVersion,
       resultId: report.resultId,
-      verdict: 'human',
+      verdict,
       note: 'Read both facts',
     });
   };
@@ -298,12 +302,18 @@ async function fixture(
       },
       'append',
     );
-  const end = async (turn: number, success = true) => {
+  const end = async (
+    turn: number,
+    success: boolean | SessionEvent<'turn/end'>['data']['reason'] = true,
+  ) => {
     await emit('turn/end', {
       turn,
-      reason: success
-        ? { kind: 'completed' }
-        : { kind: 'error', error: { code: 'SYNTHETIC_MODEL_FAILURE' } },
+      reason:
+        typeof success !== 'boolean'
+          ? success
+          : success
+            ? { kind: 'completed' }
+            : { kind: 'error', error: { code: 'SYNTHETIC_MODEL_FAILURE' } },
     });
     agent.status = 'idle';
     resolveIdle();
@@ -415,7 +425,7 @@ async function registerNativeDelivery(f: Awaited<ReturnType<typeof fixture>>, tu
     taskId: f.task.id,
     resultId: f.report.resultId,
     text: args.text,
-    humanAcceptanceRequired: true,
+    humanAcceptanceRequired: f.store.getTask(f.task.id).lifecycle === 'review',
     nativeDelivery: true,
   });
   return args.text;
@@ -461,6 +471,50 @@ test('the native entry uses the completed reply and registered long review URL',
       1,
     );
     assert.equal(f.store.runResult(f.run.id)?.humanAcceptedAt, null);
+  } finally {
+    await f.close();
+  }
+});
+
+test('automatic review can accept and deliver in the original chat after five minutes', async (t) => {
+  const f = await fixture(t, undefined, { reviewPolicy: 'bot' });
+  try {
+    await f.pulse();
+    await f.enter(1);
+    t.mock.timers.tick(301_000);
+    assert.equal(f.agent.status, 'running');
+    assert.equal(f.counts().cancels, 0);
+    await f.call('accept-after-five-minutes', {
+      action: 'review',
+      taskId: f.task.id,
+      expectedRowVersion: f.store.getTask(f.task.id).rowVersion,
+      resultId: f.report.resultId,
+      verdict: 'accept',
+      note: 'Read both facts',
+    });
+    const text = '两项事实已回读，验收通过。';
+    await f.call('deliver-after-five-minutes', {
+      action: 'deliver',
+      taskId: f.task.id,
+      resultId: f.report.resultId,
+      text,
+    });
+    const reply = await f.assistant(1, [{ type: 'text', text }]);
+    await f.end(1);
+    const receipt = f.store.taskDetail(f.task.id).chatDelivery;
+    assert.equal(f.store.getTask(f.task.id).lifecycle, 'completed');
+    assert.equal(receipt?.state, 'delivered');
+    const deliveries = f.store.chatDeliveries(
+      f.agent.id,
+      1,
+      f.events.at(-1).seq,
+      reply.data.message.id,
+    );
+    assert.deepEqual(
+      deliveries.map(({ resultId, deliveryText }) => ({ resultId, deliveryText })),
+      [{ resultId: f.report.resultId, deliveryText: text }],
+    );
+    assert.deepEqual(f.counts(), { followups: 1, dispatches: 0, cancels: 0 });
   } finally {
     await f.close();
   }
@@ -642,6 +696,206 @@ test('model failure after committed review supplements final delivery without ex
   }
 });
 
+for (const interruption of [
+  'before-entry',
+  'before-input',
+  'step-error',
+  'crash',
+  'disposed',
+] as const)
+  test(`an interrupted review resumes the exact stored result (${interruption})`, async (t) => {
+    const f = await fixture(t, true, { reviewPolicy: 'bot' });
+    try {
+      await f.pulse();
+      if (interruption === 'before-entry') f.agent.cancel();
+      else if (interruption === 'before-input') {
+        await f.emit('turn/start', { turn: 1 });
+        await f.end(1, { kind: 'interrupted' });
+      } else {
+        await f.enter(1);
+        await f.assistant(1, [{ type: 'text', text: '正在核对成果。' }]);
+        const reason =
+          interruption === 'crash'
+            ? { kind: 'interrupted' as const }
+            : interruption === 'disposed'
+              ? { kind: 'aborted' as const, reason: { kind: 'disposed' as const } }
+              : false;
+        if (interruption === 'crash') {
+          // A restarted DSH Agent closes the persisted tail with this native reason.
+          f.events.push({ type: 'turn/end', seq: f.events.length, data: { turn: 1, reason } });
+          await f.checkpoint();
+          f.agent.cancel();
+        } else await f.end(1, reason);
+      }
+      await f.reload(true);
+      assert.equal(f.store.getTask(f.task.id).managerReviewed, false);
+      await f.pulse();
+      await f.pulse(31_000);
+      assert.equal(f.counts().followups, 2);
+      assert.equal(f.agent.lastMessage.source.eventId, f.ready.id);
+      assert.match(f.agent.lastMessage.content[0].text, /Resume review of the existing result/);
+      await f.enter(2);
+      assert.equal(
+        (await f.call('resumed-detail', { action: 'detail', taskId: f.task.id })).result.id,
+        f.report.resultId,
+      );
+      assert.match(String(f.guard('bash')), /Delivery-only/);
+      for (const action of ['dispatch', 'create', 'review'])
+        await assert.rejects(
+          f.call(`resume-denied-${action}`, {
+            action,
+            taskId: f.task.id,
+            resultId: f.report.resultId,
+            verdict: 'rework',
+          }),
+          { code: 'delivery-only' },
+        );
+      await f.review(2, 'accept');
+      const draft = await registerNativeDelivery(f, 2);
+      const final = await f.assistant(2, [{ type: 'text', text: draft }]);
+      await f.end(2);
+      const endSeq = JSON.parse(String(f.state()?.payload)).chatDelivery.endSeq;
+      assert.equal(f.store.chatDeliveries(f.agent.id, 2, endSeq, final.data.message.id).length, 1);
+      await f.reload(true);
+      await f.pulse(120_000);
+      assert.equal(f.store.getTask(f.task.id).lifecycle, 'completed');
+      assert.equal(f.store.db.prepare('SELECT count(*) AS n FROM reviews').get()?.n, 1);
+      assert.equal(f.store.db.prepare('SELECT count(*) AS n FROM runs').get()?.n, 1);
+      assert.equal(f.counts().followups, 2);
+      assert.equal(f.counts().dispatches, 0);
+    } finally {
+      await f.close();
+    }
+  });
+
+for (const stage of ['before-draft', 'review-progress', 'registered-draft'] as const)
+  test(`a durable verdict survives a crash and resumes only the unsent handoff (${stage})`, async (t) => {
+    const f = await fixture(t, true, { reviewPolicy: 'bot' });
+    try {
+      await f.pulse();
+      await f.enter(1);
+      await f.review(1, 'accept');
+      const initialDraft = stage === 'registered-draft' ? await registerNativeDelivery(f, 1) : null;
+      if (stage === 'review-progress')
+        await f.assistant(
+          1,
+          [
+            { type: 'text', text: '检查已通过，正在整理交付。' },
+            { type: 'tool-call', id: 'lookup-detail', name: 'super_bot_manage', arguments: '{}' },
+          ],
+          'tool-calls',
+        );
+      f.events.push({
+        type: 'turn/end',
+        seq: f.events.length,
+        data: { turn: 1, reason: { kind: 'interrupted' } },
+      });
+      await f.checkpoint();
+      f.agent.cancel();
+      await f.reload(true);
+      await f.pulse();
+      await f.pulse(31_000);
+      assert.equal(f.counts().followups, 2);
+      assert.equal(
+        f.agent.lastMessage.source.eventId,
+        `manager-event:delivery:${f.report.resultId}`,
+      );
+      await f.enter(2);
+      await assert.rejects(f.review(2, 'accept'), { code: 'delivery-only' });
+      const draft = initialDraft ?? (await registerNativeDelivery(f, 2));
+      const reply = await f.assistant(2, [{ type: 'text', text: draft }]);
+      await f.end(2);
+      const endSeq = JSON.parse(String(f.state()?.payload)).chatDelivery.endSeq;
+      assert.equal(f.store.chatDeliveries(f.agent.id, 2, endSeq, reply.data.message.id).length, 1);
+      await f.reload(true);
+      await f.pulse(120_000);
+      assert.equal(f.store.getTask(f.task.id).lifecycle, 'completed');
+      assert.equal(f.store.db.prepare('SELECT count(*) AS n FROM reviews').get()?.n, 1);
+      assert.equal(f.store.db.prepare('SELECT count(*) AS n FROM runs').get()?.n, 1);
+      assert.equal(f.counts().followups, 2);
+      assert.equal(f.counts().dispatches, 0);
+    } finally {
+      await f.close();
+    }
+  });
+
+for (const linked of ['result', 'attachment'] as const)
+  test(`a completed review reply already names the exact ${linked} so no second reply is sent`, async (t) => {
+    const f = await fixture(t);
+    try {
+      await f.pulse();
+      await f.enter(1);
+      await f.review();
+      await f.assistant(1, [
+        { type: 'text', text: linked === 'result' ? f.resultLink() : f.fileLink() },
+      ]);
+      await f.end(1);
+      await f.reload(true);
+      await f.pulse(120_000);
+      assert.equal(f.state()?.state, 'unknown');
+      assert.equal(f.counts().followups, 1);
+      assert.equal(f.store.taskDetail(f.task.id).deliveredResult, null);
+    } finally {
+      await f.close();
+    }
+  });
+
+for (const started of [false, true])
+  test(`an admitted delivery is eligible again only if its native input never entered (started=${started})`, async (t) => {
+    const f = await fixture(t);
+    try {
+      await f.pulse();
+      await f.enter(1);
+      await f.review();
+      await f.end(1, false);
+      await f.pulse();
+      assert.equal(f.state()?.state, 'sending');
+      if (started) {
+        await f.emit('turn/start', { turn: 2 });
+        await f.end(2, { kind: 'interrupted' });
+      } else f.agent.cancel();
+      await f.reload(true);
+      await f.pulse();
+      assert.equal(f.state()?.state, 'pending');
+      await f.pulse(31_000);
+      assert.equal(f.counts().followups, 3);
+      await f.enter(3);
+      const draft = await registerNativeDelivery(f, 3);
+      await f.assistant(3, [{ type: 'text', text: draft }]);
+      await f.end(3);
+      assert.equal(f.state()?.state, 'done');
+      assert.equal(f.store.managerInfo(f.bot.id).uncertainDeliveries.length, 0);
+      assert.equal(
+        f.store.db
+          .prepare('SELECT attempts FROM outbox WHERE id=?')
+          .get(f.agent.lastMessage.source.eventId)?.attempts,
+        1,
+      );
+      assert.equal(f.counts().dispatches, 0);
+    } finally {
+      await f.close();
+    }
+  });
+
+for (const reviewed of [false, true])
+  test(`a deliberate Stop does not resume result work after restart (reviewed=${reviewed})`, async (t) => {
+    const f = await fixture(t, true, { reviewPolicy: 'bot' });
+    try {
+      await f.pulse();
+      await f.enter(1);
+      if (reviewed) await f.review(1, 'accept');
+      await f.end(1, { kind: 'aborted', reason: { kind: 'user' } });
+      await f.reload(true);
+      await f.pulse(120_000);
+      assert.equal(f.counts().followups, 1);
+      assert.equal(f.counts().dispatches, 0);
+      assert.equal(f.store.getTask(f.task.id).managerReviewed, reviewed);
+      assert.equal(f.store.taskDetail(f.task.id).deliveredResult, null);
+    } finally {
+      await f.close();
+    }
+  });
+
 test('the original review turn can deliver without an extra wake, but never before the durability barrier', async (t) => {
   const f = await fixture(t);
   try {
@@ -754,6 +1008,56 @@ async function completeResult(f: DeliveryFixture, taskId: string, summary: strin
     expectedRowVersion: f.store.getTask(taskId).rowVersion,
   };
 }
+
+for (const [action, description] of [
+  ['pause', 'paused'],
+  ['takeover', 'taken over'],
+  ['close', 'closed'],
+] as const)
+  test(`another task reaches review after the interrupted task is ${description}`, async (t) => {
+    const f = await fixture(t, true, { reviewPolicy: 'bot' });
+    try {
+      await f.pulse();
+      await f.enter(1);
+      await f.end(1, false);
+      const before = f.store.getTask(f.task.id);
+      if (action === 'close') f.store.requestTaskClose('close', before.id, before.rowVersion);
+      else
+        f.store.controlTask(
+          action,
+          before.id,
+          before.rowVersion,
+          action === 'pause' ? 'paused' : 'manual',
+        );
+      const other = f.store.createTask('other', {
+        botId: f.bot.id,
+        goal: 'Write a second set of facts',
+        scope: 'Own files',
+        acceptance: 'Read second file',
+      });
+      const binding = f.store.beginBinding(
+        'other-binding',
+        other.id,
+        other.rowVersion,
+        f.agent.session.header.cwd,
+      );
+      f.store.confirmBinding(binding.id, binding.requestedSessionId);
+      await completeResult(f, other.id, 'second result');
+      f.store.settleManagerEvent(`manager-event:created:${other.id}`);
+      await f.reload(true);
+      await f.pulse(31_000);
+      assert.equal(f.counts().followups, 2);
+      assert.equal(
+        f.agent.lastMessage.source.eventId,
+        `manager-event:settled:${f.store.latestRun(other.id)?.id}`,
+      );
+      assert.equal(f.store.getTask(before.id).managerReviewed, false);
+      assert.equal(f.store.taskDetail(before.id).deliveredResult, null);
+      assert.equal(f.counts().dispatches, 0);
+    } finally {
+      await f.close();
+    }
+  });
 
 async function undeliveredUpdate(f: DeliveryFixture) {
   await f.pulse();
@@ -1560,7 +1864,8 @@ test('DF-14 rejects foreign Bot, Task and native session and leaves an obsolete 
     assert.equal(f.state()?.state, 'sending');
     await f.emitForeign(manager.requestedSessionId, 'user/message', input);
     assert.equal(f.state()?.state, 'sending');
-    f.agent.cancel();
+    await f.emit('turn/start', { turn: 2 });
+    await f.end(2, { kind: 'aborted', reason: { kind: 'user' } });
     await f.reload(true);
     await f.pulse();
     assert.equal(f.state()?.state, 'unknown');

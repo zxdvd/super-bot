@@ -2599,15 +2599,32 @@ for (const waiters of [1, 12]) {
       'one Manager wake per Bot while the native turn is active',
     );
     await enterManager(manager);
-    await f.call('review-independent', {
+    const reviewArgs = {
       action: 'review',
       taskId: ready.task.id,
       expectedRowVersion: ready.task.rowVersion,
       resultId: ready.result!.id,
       verdict: 'human',
       note: 'Evidence read',
-    });
-    await endManager(manager, 'Independent Worker result examined');
+    };
+    await f.emit(
+      {
+        type: 'tool/call',
+        data: {
+          turn: manager.turn,
+          step: 0,
+          name: 'super_bot_manage',
+          callId: 'review-independent',
+          arguments: JSON.stringify(reviewArgs),
+        },
+      },
+      manager.id,
+    );
+    await f.call('review-independent', reviewArgs);
+    await endManager(
+      manager,
+      'Independent Worker result examined against https://example.test/criteria',
+    );
     assert.equal(
       notice(settled),
       undefined,

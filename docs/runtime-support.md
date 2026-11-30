@@ -23,7 +23,7 @@
 | 普通停止与未知停止 | 已验证 | cancel 回执不算结束；真实 10 秒不响应取消转恢复；迟到收敛不伪造成功。`smoke:execution`、`smoke-stop-timeout.mjs` |
 | 执行结论 | 本地与只读镜像已验证 | 收尾回执和最终报告相符时，列表、详情和审计显示「任务受阻」或「执行失败」。明确登记了观察条件的阶段可以显示「等待外部条件」。旧账本可直接读取。 |
 | Worker 预算 | Full Access 不附加预算；files 已验证 | 以下只适用于旧 files 模式：每 Run 最多 40 步或 10 分钟；实际 40 步和 600,026 ms 计时通过。预算后暂停并核对，不自动重试。`smoke-budget.mjs` |
-| Manager 约束 | 已验证 | 单 Bot 一轮、全局两轮；实际 12 步、自动轮次 5 分钟、每小时 20 次唤醒及换会话不重置额度均通过 `smoke-manager-budget.mjs`。files 模式手动管理对话受 12 步限制，Full Access 为 24 步，没有自动轮次计时器；`smoke-manager-capacity.mjs` 真实两轮占位、第三轮排队与释放后进入通过 |
+| Manager 约束 | 已验证 | 单 Bot 一轮，全局默认两轮。files 模式每轮最多 12 步，Full Access 模式每轮最多 24 步。`smoke-manager-budget.mjs` 验证 12 步、每小时 20 次唤醒及换会话保留额度。`smoke-manager-capacity.mjs` 验证两轮占位、第三轮排队与释放后进入。[REQ-011 宿主验收](../specs/changes/2026-11-chat-task-continuity/req-011.md)记录了超过五分钟的原聊天交付和重启后的收尾。 |
 | Manager 迟到命令 | 已验证 | 用户已修改目标时，旧派工不能启动 Worker。用户明确暂停自动管理后，迟到的派工或验收不能生效。`smoke-manager-stale.mjs` |
 | Manager 更换回执 | 已验证 | 重试只对应原准备代数；配置变化后的新 Manager 不被旧请求选择模型。首次继承在原生解析后重新核对当前身份。`smoke-manager-lifecycle.mjs`、5 项适配层回归 |
 | Worker 并发 | 按 Bot 独立计数，默认各 5 个 | 在 Bot 的「工作 → 设置与维护 → Worker 并发」修改上限。使用 `node scripts/smoke-bot-capacity.mjs` 验证两个 Bot 同时各占 5 个名额、排队和调额补位。浏览器参数与飞书烟测相同。 |

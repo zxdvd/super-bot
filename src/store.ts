@@ -667,18 +667,22 @@ export class Store {
     reason: string,
     taskId: string | null,
     priority = 0,
-    delivery?: {
-      resultId: string;
-      taskRevision: number;
-      reviewSessionId?: string;
-      reviewCallId?: string;
-      deliverSessionId?: string;
-      deliverCallId?: string;
-    },
+    resultWork?:
+      | { reviewResultId: string }
+      | {
+          resultId: string;
+          taskRevision: number;
+          reviewSessionId?: string;
+          reviewCallId?: string;
+          reviewReceiptStartSeq?: number;
+          deliverSessionId?: string;
+          deliverCallId?: string;
+        },
   ): void {
     if (this.isBotDeleted(botId)) return;
     this.getBot(botId); // Readiness is a delivery gate, never permission to lose a durable notification.
-    if (delivery && !this.usesNativeResultDelivery(delivery.resultId)) return;
+    const delivery = resultWork && 'resultId' in resultWork;
+    if (delivery && !this.usesNativeResultDelivery(resultWork.resultId)) return;
     this.db
       .prepare('INSERT OR IGNORE INTO outbox(id,kind,taskId,payload,createdAt) VALUES (?,?,?,?,?)')
       .run(
@@ -694,7 +698,8 @@ export class Store {
             /^(budget-stopped:|recovery:|approval:|settled:|delivery:|task-closed:|close-blocked:)/.test(
               key,
             ),
-          ...(delivery ? { deliveryOnly: true, nativeDelivery: true, ...delivery } : {}),
+          ...resultWork,
+          ...(delivery ? { deliveryOnly: true, nativeDelivery: true } : {}),
         }),
         Date.now(),
       );
@@ -945,10 +950,11 @@ export class Store {
       if (
         (Number(row.attempts) > 0 || payload.messageId != null) &&
         !(
-          (payload.deliveryOnly || id.startsWith('manager-event:mandate-message:')) &&
           typeof payload.messageId === 'string' &&
           payload.messageId.length > 0 &&
-          payload.deliveryAttemptEnd?.messageId === payload.messageId
+          (((payload.deliveryOnly || id.startsWith('manager-event:mandate-message:')) &&
+            payload.deliveryAttemptEnd?.messageId === payload.messageId) ||
+            (payload.reviewResultId && payload.reviewAttemptEnded === payload.messageId))
         )
       ) {
         this.db.prepare("UPDATE outbox SET state='unknown' WHERE id=?").run(id);
@@ -1016,6 +1022,49 @@ export class Store {
       .prepare("UPDATE outbox SET state='unknown' WHERE id=? AND state IN ('sending','entered')")
       .run(id);
   }
+  currentResultWork(task: Task, resultId: string, reviewPending = false): Run | undefined {
+    const run = this.latestRun(task.id);
+    if (
+      this.taskClose(task.id) ||
+      !['review', 'completed'].includes(task.lifecycle) ||
+      (reviewPending && (task.lifecycle !== 'review' || task.managerReviewed)) ||
+      run?.state !== 'settled' ||
+      run.taskRevision !== task.taskRevision ||
+      run.bindingId !== this.activeBinding(task.id)?.id
+    )
+      return;
+    if (this.runResult(run.id)?.id === resultId) return run;
+  }
+  retryManagerReview(event: ManagerEvent, messageId: string): boolean {
+    const { reviewResultId } = JSON.parse(event.payload);
+    if (
+      !event.taskId ||
+      !reviewResultId ||
+      !this.currentResultWork(this.getTask(event.taskId), reviewResultId, true)
+    )
+      return false;
+    return (
+      this.db
+        .prepare(`UPDATE outbox SET state='pending',payload=json_set(payload,'$.reviewAttemptEnded',?,
+        '$.nextAttemptAt',?,'$.deferReason','原验收轮中断，等待继续核对当前成果。')
+        WHERE id=? AND state IN ('entered','unknown') AND json_extract(payload,'$.messageId')=?`)
+        .run(messageId, Date.now() + DELIVERY_RETRY_DELAY_MS, event.id, messageId).changes === 1
+    );
+  }
+  releaseUnenteredManagerDelivery(id: string, messageId: string): boolean {
+    return (
+      this.db
+        .prepare(`UPDATE outbox SET state='pending',attempts=attempts-1,
+          payload=json_remove(json_set(payload,'$.nextAttemptAt',?),
+            '$.messageId','$.messageJson','$.notificationReceiptStart','$.notificationReceiptTurn')
+          WHERE id=? AND kind='manager.notify' AND state='unknown' AND attempts=1
+            AND json_extract(payload,'$.messageId')=?
+            AND json_extract(payload,'$.nativeDelivery')=1
+            AND json_extract(payload,'$.deliveryAttemptEnd.callId') IS NOT NULL
+            AND coalesce(json_extract(payload,'$.deliveryRetryExhausted'),0)=0`)
+        .run(Date.now() + DELIVERY_RETRY_DELAY_MS, id, messageId).changes === 1
+    );
+  }
   private stopManagerDeliveryRetries(id: string, botId: string): void {
     const changed = this.db
       .prepare(
@@ -1031,7 +1080,7 @@ export class Store {
     writeTransaction(this.db, () => {
       const row = this.db
         .prepare(`SELECT state,payload,attempts FROM outbox
-          WHERE id=? AND kind='manager.notify' AND state IN ('pending','entered')
+          WHERE id=? AND kind='manager.notify' AND state IN ('pending','entered','unknown')
           AND json_extract(payload,'$.nativeDelivery')=1`)
         .get(id);
       if (!row) return;
@@ -1041,17 +1090,23 @@ export class Store {
       if (row.state === 'entered' && proof.messageId && payload.messageId === proof.messageId) {
         this.stopManagerDeliveryRetries(id, payload.botId);
       } else if (
-        row.state === 'pending' &&
         Number(row.attempts) === 0 &&
         !payload.deliveryAttemptEnd &&
         proof.callId &&
-        payload.deliverSessionId === proof.sessionId &&
-        payload.deliverCallId === proof.callId
+        ((payload.deliverSessionId === proof.sessionId && payload.deliverCallId === proof.callId) ||
+          (!payload.deliveryText &&
+            payload.reviewSessionId === proof.sessionId &&
+            payload.reviewCallId === proof.callId &&
+            payload.reviewReceiptStartSeq !== undefined))
       ) {
         this.db
-          .prepare(`UPDATE outbox SET payload=json_set(payload,'$.deliveryAttemptEnd',json(?),
+          .prepare(`UPDATE outbox SET state='pending',payload=json_set(payload,'$.deliveryAttemptEnd',json(?),
             '$.nextAttemptAt',?) WHERE id=?`)
-          .run(JSON.stringify(proof), Date.now() + DELIVERY_RETRY_DELAY_MS, id);
+          .run(
+            JSON.stringify(proof),
+            Date.now() + (payload.deliveryText ? DELIVERY_RETRY_DELAY_MS : 0),
+            id,
+          );
       }
     });
   }
@@ -1090,7 +1145,12 @@ export class Store {
     // A legacy pending row with any prior enqueue hint is NOT proof that delivery never happened.
     this.db
       .prepare(
-        "UPDATE outbox SET state='unknown' WHERE kind='manager.notify' AND state='pending' AND (attempts>0 OR json_extract(payload,'$.messageId') IS NOT NULL) AND NOT ((coalesce(json_extract(payload,'$.deliveryOnly'),0)=1 OR id LIKE 'manager-event:mandate-message:%') AND json_extract(payload,'$.messageId') IS NOT NULL AND coalesce(json_extract(payload,'$.deliveryAttemptEnd.messageId')=json_extract(payload,'$.messageId'),0)=1)",
+        `UPDATE outbox SET state='unknown' WHERE kind='manager.notify' AND state='pending'
+          AND (attempts>0 OR json_extract(payload,'$.messageId') IS NOT NULL)
+          AND NOT (json_extract(payload,'$.messageId') IS NOT NULL AND
+            (coalesce(json_extract(payload,'$.reviewAttemptEnded')=json_extract(payload,'$.messageId'),0)=1 OR
+              ((coalesce(json_extract(payload,'$.deliveryOnly'),0)=1 OR id LIKE 'manager-event:mandate-message:%')
+                AND coalesce(json_extract(payload,'$.deliveryAttemptEnd.messageId')=json_extract(payload,'$.messageId'),0)=1)))`,
       )
       .run();
     // Keep entered delivery attempts until the adapter verifies their durable turn/end; never requeue on restart alone.
@@ -1150,9 +1210,16 @@ export class Store {
       .prepare(`SELECT id,taskId,payload,state,createdAt FROM outbox
         WHERE kind='manager.notify' AND state IN ('pending','sending','entered','unknown')
           AND json_extract(payload,'$.nativeDelivery')=1 AND json_extract(payload,'$.botId')=?
-          AND json_extract(payload,'$.deliverSessionId')=?
-          AND json_extract(payload,'$.receiptStartSeq')=? ORDER BY createdAt,id`)
-      .all(manager.botId, manager.sessionId, startSeq) as unknown as ManagerEvent[];
+          AND ((json_extract(payload,'$.deliverSessionId')=? AND json_extract(payload,'$.receiptStartSeq')=?)
+            OR (json_extract(payload,'$.reviewSessionId')=? AND json_extract(payload,'$.reviewReceiptStartSeq')=?))
+          ORDER BY createdAt,id`)
+      .all(
+        manager.botId,
+        manager.sessionId,
+        startSeq,
+        manager.sessionId,
+        startSeq,
+      ) as unknown as ManagerEvent[];
   }
   pendingNativeDeliveryReceipts(
     manager: { id: string; botId: string; sessionId: string | null },
@@ -3625,7 +3692,7 @@ export class Store {
         .get(id) as { kind: WorkReport['kind']; data: string } | undefined;
       if (!last || this.getRunInput(id).state !== 'entered' || task.controlMode === 'manual')
         throw new AppError('no-result', '执行已空闲，但没有可确认的最终报告。');
-      const report = JSON.parse(last.data) as WorkReport;
+      const report = JSON.parse(last.data) as WorkReport & { nativeDelivery?: true };
       const failed = last.kind === 'blocked' || last.kind === 'failed';
       this.db
         .prepare('UPDATE runs SET state=?,finishedAt=?,note=? WHERE id=?')
@@ -3692,12 +3759,16 @@ export class Store {
           this.db.prepare("UPDATE tasks SET controlMode='paused' WHERE id=?").run(run.taskId);
         this.event('run.reconciled', run.taskId, { runId: id });
       }
+      const reviewResult =
+        last.kind === 'ready' && report.nativeDelivery ? this.runResult(id) : null;
       if (notify)
         this.enqueueManager(
           task.botId,
           `settled:${id}`,
           `执行已结束，报告类型 ${last.kind}。请读当前账本和成果，不要重放旧输入。`,
           task.id,
+          0,
+          reviewResult ? { reviewResultId: reviewResult.id } : undefined,
         );
       else if (failed && this.runTurn(id)?.quiet === 1) {
         // The restarted process can verify this attempt, but still must reconcile newer input.
@@ -5934,7 +6005,7 @@ export class Store {
     verdict: 'accept' | 'rework' | 'human',
     text: string,
     requested?: { verdict: 'accept'; note: string },
-    chatReview?: { reviewSessionId: string; reviewCallId: string },
+    chatReview?: { reviewSessionId: string; reviewCallId: string; reviewReceiptStartSeq?: number },
   ): Task {
     const note = requiredText(text, '验收判断');
     return this.command(
@@ -5954,6 +6025,8 @@ export class Store {
           run = this.latestRun(taskId),
           result = run ? this.runResult(run.id) : null;
         if (task.botId !== botId) throw new AppError('scope', '只能处理自己负责的任务。');
+        this.assertNoTaskClose(taskId);
+        this.mandates.canDispatch(task);
         if (
           task.rowVersion !== expectedRowVersion ||
           task.controlMode !== 'auto' ||
