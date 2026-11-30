@@ -1,10 +1,44 @@
 import { DatabaseSync } from 'node:sqlite';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdir, writeFile, readFile } from 'node:fs/promises';
 import { createServer } from 'node:https';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+async function openWorkInbox(page, host, bot) {
+  await page.goto(host.launchUrl, { waitUntil: 'domcontentloaded' });
+  await page
+    .getByRole('button', { name: 'Continue', exact: true })
+    .click({ timeout: 1800 })
+    .catch(() => {});
+  await page
+    .getByRole('navigation', { name: 'Bot', exact: true })
+    .getByRole('button', { name: bot.name, exact: true })
+    .click();
+  await page.getByRole('button', { name: '打开或收起当前 Bot 的工作', exact: true }).click();
+  await page.getByRole('tab', { name: '收件箱', exact: true }).click();
+}
+
+async function assertWaitingProject(page, f, detail, project) {
+  const ongoing = page.getByRole('region', { name: '进行中的项目委托', exact: true });
+  await ongoing.getByText('1', { exact: true }).waitFor();
+  await ongoing.getByRole('button', { name: project }).click();
+  const projectDetail = page.getByRole('region', { name: '项目委托详情', exact: true });
+  const goal = projectDetail.getByRole('heading', { name: detail.charter.goal, exact: true });
+  await goal.waitFor();
+  await projectDetail.getByText('在合并提交验证 A、B', { exact: true }).waitFor();
+  await projectDetail.getByText(/下次检查/).waitFor();
+  await projectDetail.getByRole('button', { name: 'MANDATE_STEP_MR', exact: true }).click();
+  const drawer = page.getByRole('dialog', { name: '任务详情' });
+  await drawer.getByRole('heading', { name: 'MANDATE_STEP_MR', exact: true }).waitFor();
+  await drawer.getByRole('button', { name: '查看项目委托', exact: true }).click();
+  await drawer.waitFor({ state: 'hidden' });
+  await goal.waitFor();
+  assert.equal(f.writes, 1);
+}
 
 export async function smokeMandates({
   data,
@@ -76,8 +110,16 @@ export async function smokeMandates({
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const origin = 'https://127.0.0.1:' + server.address().port;
-  let host, latest;
+  let host, latest, browser, page;
   try {
+    const { SUPER_BOT_TEST_PLAYWRIGHT: playwright, SUPER_BOT_TEST_BROWSER: executablePath } =
+      process.env;
+    if (playwright && executablePath) {
+      const { chromium } = await import(pathToFileURL(playwright));
+      browser = await chromium.launch({ executablePath });
+      page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
+      page.setDefaultTimeout(10000);
+    }
     for (const name of ['good', 'repair']) {
       const roots = ['shared', 'a', 'b'].map((n) => join(base, name, n));
       for (const cwd of roots) {
@@ -173,6 +215,48 @@ export async function smokeMandates({
       const t = await call(host, 'task.detail', { id: d.children[0].id });
       assert.equal(t.runHeld, false);
     }
+    const good = branches.get('good');
+    if (page) {
+      const detail = await snapshot(good);
+      for (let i = 0; i < 8; i++) {
+        const task = await call(host, 'task.create', {
+          requestId: randomUUID(),
+          botId: good.bot.id,
+          goal: `较新的已取消任务 ${i + 1}`,
+          scope: '',
+          acceptance: '',
+          controlMode: 'paused',
+        });
+        await call(host, 'task.close', {
+          requestId: randomUUID(),
+          id: task.id,
+          expectedRowVersion: task.rowVersion,
+        });
+      }
+      await openWorkInbox(page, host, good.bot);
+      await page.getByRole('button', { name: /较新的已取消任务 8/ }).waitFor();
+      assert.equal(await page.getByRole('button', { name: /MANDATE_STEP_MR/ }).count(), 0);
+      await assertWaitingProject(page, good, detail, /fixture\/good/);
+      await page.getByRole('button', { name: 'Super Bot', exact: true }).click();
+      await page.getByRole('button', { name: `${good.bot.name} · 继续聊天`, exact: true }).click();
+      const work = page.getByRole('button', { name: '打开或收起当前 Bot 的工作', exact: true });
+      await work.waitFor();
+      const project = page.getByRole('region', { name: '项目委托详情', exact: true });
+      if (!(await project.isVisible())) await work.click();
+      await project.getByRole('heading', { name: detail.charter.goal, exact: true }).waitFor();
+      const repair = branches.get('repair');
+      await assert.rejects(
+        call(host, 'mandate.list', {
+          botId: good.bot.id,
+          sessionId: repair.bot.managerId,
+          view: 'active',
+        }),
+        /当前会话不能查看此委托/,
+      );
+      await openWorkInbox(page, host, repair.bot);
+      await assertWaitingProject(page, repair, await snapshot(repair), /fixture\/repair/);
+      assert.equal(await page.getByText('fixture/good', { exact: false }).count(), 0);
+    }
     await stop('web', true);
     for (const f of branches.values()) f.state = 'merged';
     host = await launch('web', 'missing-sha', { testCa: cert });
@@ -187,6 +271,12 @@ export async function smokeMandates({
       );
       assert.equal(d.children.length, 1);
       f.visibleSha = f.sha;
+    }
+    if (page) {
+      await openWorkInbox(page, host, good.bot);
+      await assertWaitingProject(page, good, await snapshot(good), /fixture\/good/);
+      await page.getByText('已读到状态，仍缺该对象确切的提交。', { exact: true }).waitFor();
+      await page.screenshot({ path: join(base, 'mandate-wait.png') });
     }
     await stop('web', true);
     host = await launch('web', 'merged', { testCa: cert });
@@ -242,6 +332,17 @@ export async function smokeMandates({
         }),
       );
     }
+    if (page) {
+      await openWorkInbox(page, host, good.bot);
+      await page.getByRole('tab', { name: '项目委托', exact: true }).click();
+      await page.getByRole('button', { name: /跟到两个应用可以试用.*已完成/ }).click();
+      const project = page.getByRole('region', { name: '项目委托详情', exact: true });
+      await project.getByRole('heading', { name: '项目结论', exact: true }).waitFor();
+      assert.equal(await project.getByRole('button', { name: '查看成果', exact: true }).count(), 2);
+      await project.getByRole('button', { name: '查看成果', exact: true }).last().click();
+      const drawer = page.getByRole('dialog', { name: '任务详情' });
+      await drawer.getByRole('heading', { name: 'MANDATE_STEP_VERIFY', exact: true }).waitFor();
+    }
     await stop('web');
     const db = new DatabaseSync(join(data, 'ledger.sqlite'));
     try {
@@ -271,6 +372,7 @@ export async function smokeMandates({
     console.error('Last mandate facts', latest, 'Fixture', base);
     throw error;
   } finally {
+    await browser?.close();
     server.closeAllConnections();
     server.close();
   }

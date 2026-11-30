@@ -104,6 +104,7 @@ export interface Task {
     | 'blocked';
   /** Next actor from the ledger, supplied by work view queries. */
   activity?: WorkActivity | null;
+  activityReason?: 'delivery' | 'review';
   activityQuestion?: string;
   managerReviewed?: boolean;
   blockingAttention?: 'input' | 'approval' | 'recovery' | null;

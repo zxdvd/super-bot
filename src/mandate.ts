@@ -12,6 +12,17 @@ export type MandateCharter = {
   deliverEach: boolean;
 };
 
+export type MandateState = 'active' | 'paused' | 'completed' | 'closed';
+export type MandateListItem = {
+  id: string;
+  goal: string;
+  state: MandateState;
+  revision: number;
+  rowVersion: number;
+  needsOwner: boolean;
+  wait: { condition?: StageCondition; checkAt: number | null } | null;
+};
+
 export function invalidMandate(message: string): never {
   throw new AppError('mandate-invalid', message);
 }

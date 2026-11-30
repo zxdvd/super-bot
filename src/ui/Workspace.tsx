@@ -8,6 +8,7 @@ import { BotForm, TaskForm } from './work/forms.tsx';
 import { BotPanel } from './work/BotPanel.tsx';
 import { Board } from './work/Board.tsx';
 import { Inbox } from './work/Inbox.tsx';
+import { ProjectMandates } from './work/ProjectMandates.tsx';
 import { TaskDrawer } from './work/TaskDetail.tsx';
 import { TaskFilters, TaskList } from './work/TaskList.tsx';
 import type { WorkView } from './work/storage.ts';
@@ -20,10 +21,11 @@ const VIEWS: readonly (readonly [WorkView, string])[] = [
   ['inbox', '收件箱'],
   ['board', '看板'],
   ['list', '全部'],
+  ['mandates', '项目委托'],
 ];
 
 function Summary({ w }: { w: WorkspaceState }) {
-  if (w.view === 'list' || w.view === 'settings' || !w.page) return null;
+  if (w.view === 'list' || w.view === 'mandates' || w.view === 'settings' || !w.page) return null;
   const groups = inboxGroups(w.page.items, w.seen, w.now);
   return (
     <WorkBadges
@@ -222,6 +224,7 @@ function Body({
   if (w.view === 'settings')
     return <BotPanel w={w} bot={bot} focusFeishu={focusFeishu} onBotDeleted={onBotDeleted} />;
   if (w.view === 'board') return <Board w={w} />;
+  if (w.view === 'mandates') return <ProjectMandates w={w} />;
   if (w.view === 'list')
     return (
       <>

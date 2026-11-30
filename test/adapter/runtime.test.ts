@@ -27,6 +27,16 @@ test('a legacy Manager deadline in profile config has no effect on runtime limit
   assert.deepEqual(runtimeLimits(legacy), { managerWakesPerHour: 7, managerConcurrentWakes: 3 });
 });
 
+test('the shared Manager limit is only applied when configured', () => {
+  const { managerConcurrentWakes, managerWakesPerHour } = Config({});
+  assert.deepEqual(runtimeLimits({ managerConcurrentWakes, managerWakesPerHour }), {
+    managerWakesPerHour: 20,
+    managerConcurrentWakes: undefined,
+  });
+  assert.equal(Config({ managerConcurrentWakes: 2 }).managerConcurrentWakes, 2);
+  assert.throws(() => Config({ managerConcurrentWakes: 0 }));
+});
+
 test('full roles select independent models and the complete native permission preset', () => {
   const selected: unknown[] = [],
     presets: unknown[] = [];

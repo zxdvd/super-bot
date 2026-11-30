@@ -18,6 +18,7 @@ function fixture(options: RuntimeOptions = {}) {
   const agents = new Map<string, any>();
   let creates = 0,
     resolves = 0;
+  let automaticModelCalls = 0;
   let beforeResolve: ((id: string) => Promise<void>) | undefined;
   let agentCreated: ((event: { agent: any }) => void) | undefined;
   const titles = new Map<any, any>();
@@ -26,6 +27,12 @@ function fixture(options: RuntimeOptions = {}) {
     tools: { register: () => () => {} },
     agents: { list: () => [], get: (id: string) => agents.get(id) },
     jobs: { list: () => [] },
+    llm: {
+      prepareCall: async () => {
+        automaticModelCalls++;
+        throw Error('Synthetic provider failure');
+      },
+    },
     on: (event: string, handler: typeof agentCreated) => {
       if (event === 'agent/created') agentCreated = handler;
       return () => {};
@@ -90,6 +97,7 @@ function fixture(options: RuntimeOptions = {}) {
     managers,
     agents,
     counts: () => ({ creates, resolves }),
+    automaticModelCalls: () => automaticModelCalls,
     beforeResolve: (callback: (id: string) => Promise<void>) => {
       beforeResolve = callback;
     },
@@ -103,6 +111,106 @@ function fixture(options: RuntimeOptions = {}) {
   };
 }
 const model = { provider: 'fake', model: 'explicit-original' };
+
+for (const managerConcurrentWakes of [undefined, 1]) {
+  test(`automatic wakes serialize each Bot with shared limit ${managerConcurrentWakes}`, async () => {
+    const f = fixture({ managerModel: model, managerConcurrentWakes });
+    f.managers.install();
+    const pump = () => (f.managers as unknown as { pump(): Promise<void> }).pump();
+    async function prepare(name: string) {
+      const bot =
+        name === 'first'
+          ? f.bot
+          : f.store.createBot(`create:${name}`, { name, instructions: 'Synthetic' });
+      const { sessionId } = await f.managers.prepare(`prepare:${name}`, bot.id);
+      const agent = f.agents.get(sessionId!);
+      const messages: string[] = [];
+      let idle = Promise.resolve(),
+        finish = () => {};
+      agent.followup = (message: { id: string; source: { eventId: string } }) => {
+        messages.push(message.source.eventId);
+        assert.equal(agent.status, 'idle');
+        f.store.managerEventEntered(message.source.eventId, message.id);
+        agent.status = 'running';
+        idle = new Promise((resolve) => {
+          finish = resolve;
+        });
+      };
+      agent.whenIdle = () => idle;
+      agent.cancel = () => {
+        agent.status = 'idle';
+        finish();
+      };
+      const enqueue = (label: string) => {
+        const key = `${name}:${label}`;
+        f.store.enqueueManager(bot.id, key, 'Synthetic event', null);
+        return `manager-event:${key}`;
+      };
+      const complete = async () => {
+        if (agent.status === 'running') {
+          f.store.managerNotificationDelivered(messages.at(-1)!, agent.id, {
+            turn: messages.length,
+            messageId: `reply:${messages.length}`,
+            seq: messages.length * 4 + 2,
+            endSeq: messages.length * 4 + 3,
+          });
+          agent.cancel();
+        }
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      };
+      return { bot, agent, messages, enqueue, complete };
+    }
+
+    try {
+      const first = await prepare('first');
+      const original = first.enqueue('first');
+      await pump();
+      assert.deepEqual(first.messages, [original]);
+
+      const sameBot = first.enqueue('second');
+      const other = await prepare('other');
+      const otherBot = other.enqueue('notice');
+      const project = await prepare('project');
+      f.store.mandates.create(
+        project.bot.id,
+        {
+          sessionId: project.agent.id,
+          messageId: 'mandate-owner',
+          seq: 1,
+          text: 'Check the synthetic project',
+        },
+        {
+          goal: 'Check the synthetic project',
+          criteria: ['Document exists'],
+          repositories: [project.agent.session.header.cwd],
+          actions: ['read'],
+          boundaries: 'Synthetic project only',
+        },
+      );
+      await pump();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.deepEqual(first.messages, [original]);
+      assert.equal(f.store.managerEvent(sameBot)?.state, 'pending');
+      assert.deepEqual(other.messages, managerConcurrentWakes === 1 ? [] : [otherBot]);
+      if (managerConcurrentWakes === 1) {
+        assert.equal(f.store.managerEvent(otherBot)?.state, 'pending');
+        assert.ok(f.store.mandates.pending(project.bot.id));
+      }
+      assert.equal(f.automaticModelCalls(), managerConcurrentWakes === 1 ? 0 : 1);
+
+      for (let i = 0; i < 3; i++) {
+        await first.complete();
+        await other.complete();
+        await pump();
+      }
+      assert.deepEqual(other.messages, [otherBot]);
+      assert.deepEqual(first.messages, [original, sameBot]);
+      assert.equal(f.automaticModelCalls(), 1);
+    } finally {
+      await f.close();
+    }
+  });
+}
 
 test('reopening Bot chats preserves their own selections and only a new chat receives the Manager default', async () => {
   const managerModel = { provider: 'fake', model: 'manager-default' };

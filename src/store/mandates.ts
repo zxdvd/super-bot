@@ -8,9 +8,12 @@ import {
   objectValue,
   readCharter,
   type Decision,
+  type MandateListItem,
+  type MandateState,
   type MandateWait,
   type MandateObservation,
 } from '../mandate.ts';
+import type { StageCondition } from '../work-stage.ts';
 import { runCommand, writeTransaction } from './transactions.ts';
 import { workUrl } from '../work-links.ts';
 
@@ -21,7 +24,7 @@ type Row = {
   source: string;
   revision: number;
   rowVersion: number;
-  state: string;
+  state: MandateState;
   conclusion: string | null;
 };
 type Item = {
@@ -97,6 +100,41 @@ export class Mandates {
       )
       .all(botId);
   }
+  overview(botId: string, onlyActive: boolean): MandateListItem[] {
+    return this.db
+      .prepare(
+        `WITH owned AS (
+          SELECT rowid AS position,id,state,revision,rowVersion,charter,conclusion
+          FROM mandates WHERE botId=? AND (?=0 OR state='active')
+        ),
+        current_items AS (
+          SELECT i.mandateId,i.kind,i.data,i.nextCheckAt,
+            row_number() OVER (PARTITION BY i.mandateId,i.kind ORDER BY i.nextCheckAt NULLS LAST,i.rowid) AS priority
+          FROM mandate_items i JOIN owned m ON m.id=i.mandateId
+          WHERE m.state='active' AND i.state='open' AND i.kind IN ('wait','question')
+        )
+        SELECT m.id,m.state,m.revision,m.rowVersion,json_extract(m.charter,'$.goal') AS goal,
+          (q.mandateId IS NOT NULL OR (m.state='active' AND m.conclusion IS NOT NULL
+            AND json_extract(m.charter,'$.humanReview') IS TRUE)) AS needsOwner,
+          w.mandateId IS NOT NULL AS waiting,json_extract(w.data,'$.condition') AS condition,
+          w.nextCheckAt AS checkAt
+        FROM owned m
+        LEFT JOIN current_items w ON w.mandateId=m.id AND w.kind='wait' AND w.priority=1
+        LEFT JOIN current_items q ON q.mandateId=m.id AND q.kind='question' AND q.priority=1
+        ORDER BY m.position DESC`,
+      )
+      .all(botId, Number(onlyActive))
+      .map(({ needsOwner, waiting, condition, checkAt, ...row }) => ({
+        ...(row as Omit<MandateListItem, 'needsOwner' | 'wait'>),
+        needsOwner: !!needsOwner,
+        wait: waiting
+          ? {
+              condition: condition ? (JSON.parse(String(condition)) as StageCondition) : undefined,
+              checkAt: checkAt as number | null,
+            }
+          : null,
+      }));
+  }
   private items(id: string): Item[] {
     return this.db
       .prepare('SELECT * FROM mandate_items WHERE mandateId=? ORDER BY rowid')
@@ -152,11 +190,19 @@ export class Mandates {
       )
       .all('manager-event:mandate-message:' + id + ':%');
     const pending =
-      this.db
+      (this.db
         .prepare(
           "SELECT id,attempts,json_extract(payload,'$.cause') AS cause,json_extract(payload,'$.error') AS issue,json_extract(payload,'$.retryAt') AS retryAt FROM outbox WHERE kind='mandate.evaluate' AND json_extract(payload,'$.mandateId')=? AND state='pending' ORDER BY rowid DESC LIMIT 1",
         )
-        .get(id) ?? null;
+        .get(id) as
+        | {
+            id: string;
+            attempts: number;
+            cause: string;
+            issue: string | null;
+            retryAt: number | null;
+          }
+        | undefined) ?? null;
     return {
       id,
       botId,

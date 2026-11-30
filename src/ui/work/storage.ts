@@ -3,11 +3,12 @@ const BOT_KEY = 'super-bot:bot',
   VIEW_KEY = 'super-bot:view',
   SEEN_KEY = 'super-bot:seen',
   SEEN_LIMIT = 300;
-export type WorkView = 'inbox' | 'board' | 'list' | 'settings';
-export const WORK_VIEWS: readonly WorkView[] = ['inbox', 'board', 'list', 'settings'];
+export type WorkView = 'inbox' | 'board' | 'list' | 'mandates' | 'settings';
+export const WORK_VIEWS: readonly WorkView[] = ['inbox', 'board', 'list', 'mandates', 'settings'];
 export type SavedView = {
   botId: string;
   selected: string;
+  mandateId?: string;
   query: string;
   filter: string;
   offset: number;
@@ -45,6 +46,7 @@ export function rememberedView(botId: string, sessionId?: string): SavedView | u
       value &&
       value.botId === botId &&
       typeof value.selected === 'string' &&
+      (value.mandateId === undefined || typeof value.mandateId === 'string') &&
       typeof value.query === 'string' &&
       value.query.length <= 200 &&
       filters.includes(value.filter) &&

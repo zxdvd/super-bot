@@ -18,15 +18,15 @@ export interface RuntimeOptions extends WorkdirConfig {
   reviewStaleDays?: number;
   /** Automatic Bot wakes per Bot per rolling hour (default 20). */
   managerWakesPerHour?: number;
-  /** Bots woken at the same time (default 2). */
+  /** Optional host-wide limit on simultaneous automatic Bot wakes. */
   managerConcurrentWakes?: number;
 }
-const positive = (value: unknown, fallback: number) =>
-  typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : fallback;
+const positive = (value: unknown) =>
+  typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : undefined;
 export function runtimeLimits(options: RuntimeOptions) {
   return {
-    managerWakesPerHour: positive(options.managerWakesPerHour, 20),
-    managerConcurrentWakes: positive(options.managerConcurrentWakes, 2),
+    managerWakesPerHour: positive(options.managerWakesPerHour) ?? 20,
+    managerConcurrentWakes: positive(options.managerConcurrentWakes),
   };
 }
 export function fullAccessEnabled(options: RuntimeOptions): boolean {

@@ -189,6 +189,7 @@ export const canReviewResult = (task: Task) =>
   (requiresHumanAcceptance(task) || task.controlMode !== 'auto');
 
 export function resultReviewLabel(task: Task): string {
+  if (task.activityReason === 'review' && task.activity === 'working') return 'Bot 正在验收';
   if (requiresHumanAcceptance(task)) return '待你验收';
   return task.controlMode === 'auto' ? '待 Bot 验收' : 'Bot 验收已暂停';
 }
@@ -209,15 +210,14 @@ export const groupTitles: Record<WorkGroup, string> = {
   cancelled: '已取消',
 };
 export function workGroup(task: Task): WorkGroup {
+  if (task.activity !== undefined) {
+    const current = stage(task);
+    if (current === 'cancelled') return 'cancelled';
+    if (current === 'needs-you') return 'needs-you';
+    return current === 'review' || current === 'done' ? 'delivered' : 'doing';
+  }
   if (task.lifecycle === 'cancelled') return 'cancelled';
   if (task.lifecycle === 'review' || task.lifecycle === 'completed') return 'delivered';
-  if (task.activity === 'attention') return 'needs-you';
-  if (
-    task.status === 'recovery' &&
-    task.blockingAttention === null &&
-    (task.activity === 'working' || (task.activity === null && task.controlMode === 'paused'))
-  )
-    return 'doing';
   if (task.waitingForPrerequisite) return 'doing';
   return ['needs-input', 'approval', 'recovery', 'blocked', 'paused', 'manual'].includes(
     task.status,
@@ -274,6 +274,12 @@ function blocker(task: Task): Task['status'] | undefined {
 
 export function stage(task: Task): Stage {
   if (task.lifecycle === 'cancelled') return 'cancelled';
+  if (task.activity !== undefined) {
+    if (task.activity === 'attention') return 'needs-you';
+    if (task.activity === 'working') return 'running';
+    if (task.activity === 'review') return 'review';
+    return task.lifecycle === 'completed' && !task.activityReason ? 'done' : 'waiting';
+  }
   if (task.lifecycle === 'completed') return 'done';
   if (blocker(task)) return 'needs-you';
   if (task.lifecycle === 'review') return 'review';
@@ -281,13 +287,18 @@ export function stage(task: Task): Stage {
 }
 /** The short status a row shows: the stage, refined by the concrete reason where that helps. */
 export function stageText(task: Task, readOnly = false): string {
-  if (task.status === 'blocked' && task.lastRunOutcome) return runOutcomeLabel(task.lastRunOutcome);
   const s = stage(task);
+  if (task.activityReason === 'delivery')
+    return s === 'needs-you' ? '交付待核对' : s === 'running' ? 'Bot 正在交付' : '等待 Bot 交付';
   if (s === 'needs-you') {
-    const status = blocker(task) ?? task.status;
-    return status === 'needs-input' && readOnly ? '待补充' : labels[status];
+    const status = blocker(task);
+    if (status === 'blocked' && task.lastRunOutcome) return runOutcomeLabel(task.lastRunOutcome);
+    if (status) return status === 'needs-input' && readOnly ? '待补充' : labels[status];
+    return task.stageState ? '后续待核对' : '通知待核对';
   }
-  if (task.activity === 'attention') return task.stageState ? '后续待核对' : '通知待核对';
+  if (task.activityReason === 'review') return resultReviewLabel(task);
+  if (task.status === 'blocked' && task.lastRunOutcome && s !== 'running')
+    return runOutcomeLabel(task.lastRunOutcome);
   if (task.status === 'blocked' && task.stageState === 'waiting') return '等待外部条件';
   if (
     task.status === 'blocked' &&
@@ -295,11 +306,13 @@ export function stageText(task: Task, readOnly = false): string {
     (task.activity === undefined || task.activity === 'working')
   )
     return 'Bot 正在核对下一步';
-  if (task.activity === 'working' && s === 'done') return 'Bot 正在交付';
+  if (
+    task.activity === 'working' &&
+    (task.lifecycle === 'completed' || (task.lifecycle === 'review' && task.managerReviewed))
+  )
+    return 'Bot 正在交付';
   if (s === 'review') {
-    if (task.activity === 'working' && task.managerReviewed) return 'Bot 正在交付';
     if (!requiresHumanAcceptance(task)) return resultReviewLabel(task);
-    if (task.activity === 'working') return 'Bot 跟进中';
   }
   if (task.controlMode === 'paused' && task.lifecycle === 'open' && task.reviewFollowUp === 'stale')
     return '评审闲置，已停查';
@@ -311,7 +324,7 @@ export function stageText(task: Task, readOnly = false): string {
       pending: '评审反馈待处理',
       unavailable: '评审读回待重试',
     }[task.reviewFollowUp];
-  if (task.activity === 'working' && s === 'waiting') return '等待自动跟进';
+  if (task.activity === 'working' && !RUNNING.includes(task.status)) return '等待自动跟进';
   if (s === 'waiting' && task.controlMode === 'paused') return labels.paused;
   if (s === 'waiting' && task.waitingForPrerequisite) return '任务受阻';
   if (
@@ -322,10 +335,8 @@ export function stageText(task: Task, readOnly = false): string {
   return stageLabels[s];
 }
 export function stageTone(task: Task): StageTone {
-  if (blocker(task) === 'recovery') return 'danger';
-  if (task.activity === 'attention') return 'attention';
-  if (task.activity === 'working') return 'success';
-  return stageTones[stage(task)];
+  const current = stage(task);
+  return current === 'needs-you' && blocker(task) === 'recovery' ? 'danger' : stageTones[current];
 }
 
 export function unseenResult(task: Task, seenAt: number | undefined, now: number): boolean {
@@ -366,7 +377,7 @@ export function inboxGroups(
   };
   for (const task of tasks) {
     const s = stage(task);
-    const needs = task.activity === 'attention' || s === 'needs-you';
+    const needs = s === 'needs-you';
     if (isTestTask(task)) {
       (needs ? groups.blockedTests : groups.tests).push(task);
       continue;
@@ -374,8 +385,8 @@ export function inboxGroups(
     const fresh = unseenResult(task, seen[task.id], now);
     if (fresh) groups.fresh.push(task);
     if (needs) groups.attention.push(task);
-    else if (task.activity === 'working' || s === 'running') groups.active.push(task);
-    else if (task.activity === 'review' || s === 'review') groups.review.push(task);
+    else if (s === 'running') groups.active.push(task);
+    else if (s === 'review') groups.review.push(task);
     else if (s === 'waiting') groups.waiting.push(task);
     else if (!fresh) groups.recent.push(task);
   }
@@ -400,7 +411,7 @@ export const boardColumns: readonly BoardColumn[] = [
 ];
 export const boardTitles: Record<BoardColumn, string> = {
   waiting: '待安排',
-  running: '执行中',
+  running: '进行中',
   'needs-you': '需要你',
   review: '待验收',
   done: '已完成',

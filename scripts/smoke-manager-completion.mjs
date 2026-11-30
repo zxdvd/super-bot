@@ -25,7 +25,7 @@ export async function smokeManagerCompletion({
   wait,
 }) {
   const mode = process.env.SUPER_BOT_TEST_MANAGER_COMPLETION;
-  assert.ok(['all', 'wall-clock', 'restarts'].includes(mode));
+  assert.ok(['all', 'wall-clock', 'restarts', 'isolation', 'capacity'].includes(mode));
   const requests = new Map();
   const server = createServer((req, res) => {
     const label = /^\/publication\/([a-z-]+)$/.exec(req.url)?.[1];
@@ -57,7 +57,7 @@ export async function smokeManagerCompletion({
       const status = await call(host, 'manager.status', { botId: bot.id });
       return status.pending === 0 && (await inspect()).status === 'idle';
     }, 'manager initialized');
-    await probe(host, 'arm-completion-checkpoint', bot.managerId, checkpoint);
+    if (checkpoint) await probe(host, 'arm-completion-checkpoint', bot.managerId, checkpoint);
     const goal = completionGoal(label, port);
     await probe(host, 'native-prompt', bot.managerId, goal);
     const task = await wait(async () => {
@@ -67,11 +67,13 @@ export async function smokeManagerCompletion({
     const detail = () => call(host, 'task.detail', { id: task.id, sessionId: bot.managerId });
     const saved = await wait(async () => {
       const current = await detail();
-      return current.result && (await inspect()).stalled && current;
-    }, `${label}: original result saved and Manager held`);
+      return current.result && (!checkpoint || (await inspect()).stalled) && current;
+    }, `${label}: original result saved`);
     assert.deepEqual(requests.get(label), ['POST', 'GET']);
-    assert.equal(saved.task.managerReviewed, checkpoint === 'review');
     assert.equal(saved.result.checks, completionReceipt(label));
+    const work = { label, bot, task, saved, inspect, detail };
+    if (!checkpoint) return work;
+    assert.equal(saved.task.managerReviewed, checkpoint === 'review');
     assert.equal(saved.deliveredResult, null);
     const session = await inspect();
     assert.equal(session.status, 'running');
@@ -84,10 +86,10 @@ export async function smokeManagerCompletion({
     assert.ok(notice);
     const start = session.events.findLast((e) => e.type === 'turn/start' && e.seq < notice.seq);
     assert.ok(start);
-    return { label, bot, task, saved, inspect, detail, turn: start.data.turn };
+    return { ...work, turn: start.data.turn };
   }
 
-  async function verify(work) {
+  async function verify(work, attempts = 450) {
     const { label, bot, task, saved, inspect, detail } = work;
     const done = await wait(
       async () => {
@@ -95,7 +97,7 @@ export async function smokeManagerCompletion({
         return state.chatDelivery?.state === 'delivered' && state;
       },
       `${label}: exact result delivered to the original chat`,
-      450,
+      attempts,
     );
     assert.equal(done.task.lifecycle, 'completed');
     assert.equal(done.run.id, saved.run.id);
@@ -146,9 +148,69 @@ export async function smokeManagerCompletion({
     };
   }
 
+  async function concurrentReviews() {
+    const held = await begin('healthy-review', 'detail');
+    const stopped = await begin('stopped-review', 'detail');
+    const independent = await begin('independent-review');
+    if (mode === 'capacity') {
+      await delay(2200);
+      assert.equal((await independent.detail()).task.managerReviewed, false);
+      assert.equal(
+        (await independent.inspect()).events.some(
+          (e) =>
+            e.type === 'user/message' &&
+            e.data.source?.eventId === `manager-event:settled:${independent.saved.run.id}`,
+        ),
+        false,
+      );
+    } else {
+      await record(independent.label, await verify(independent, 100));
+      assert.equal((await stopped.inspect()).stalled, true);
+    }
+
+    await probe(host, 'native-cancel', stopped.bot.managerId);
+    const nativeEnd = (await stopped.inspect()).events.findLast(
+      (e) => e.type === 'turn/end' && e.data.turn === stopped.turn,
+    );
+    assert.deepEqual(nativeEnd?.data.reason, { kind: 'aborted', reason: { kind: 'user' } });
+    if (mode === 'capacity') await record(independent.label, await verify(independent));
+    assert.equal((await held.inspect()).stalled, true);
+    assert.equal((await held.inspect()).stalledAborted, false);
+    await probe(host, 'release-stalled-model', held.bot.managerId);
+    const delivered = await verify(held);
+    assert.equal(
+      (await held.inspect()).events.findLast(
+        (e) => e.type === 'turn/end' && e.data.turn === held.turn,
+      )?.data.reason.kind,
+      'completed',
+    );
+    await record(held.label, { ...delivered, turn: held.turn });
+
+    const current = await stopped.detail();
+    assert.equal(current.task.managerReviewed, false);
+    assert.equal(current.deliveredResult, null);
+    assert.equal(current.run.id, stopped.saved.run.id);
+    assert.equal(current.result.id, stopped.saved.result.id);
+    assert.deepEqual(requests.get(stopped.label), ['POST', 'GET']);
+    await record(stopped.label, {
+      turn: stopped.turn,
+      reason: nativeEnd.data.reason,
+      externalWrites: 1,
+    });
+  }
+
   try {
-    await configure('web', { hmr: false, fullAccess: true });
+    await configure('web', {
+      hmr: false,
+      fullAccess: true,
+      ...(mode === 'capacity' ? { managerConcurrentWakes: 2 } : {}),
+    });
     host = await launch('web', 'initial');
+    if (mode === 'all' || mode === 'isolation' || mode === 'capacity') await concurrentReviews();
+    if (mode === 'isolation' || mode === 'capacity') {
+      console.log('Proof', proofPath);
+      return;
+    }
     if (mode !== 'restarts') {
       const work = await begin('long-review', 'detail');
       const startedAt = performance.now();

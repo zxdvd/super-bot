@@ -2,6 +2,7 @@
 import type { ReactNode } from 'react';
 import type { Task } from '../../model.ts';
 import { inboxGroups, stage } from './format.ts';
+import { ProjectMandates } from './ProjectMandates.tsx';
 import { SystemIssues } from './SystemIssues.tsx';
 import { TaskRow } from './TaskRow.tsx';
 import type { WorkspaceState } from './useWorkspace.ts';
@@ -51,9 +52,7 @@ export function TestTasks({
   nested?: boolean;
 }) {
   if (!tasks.length) return null;
-  const blocked = tasks.filter(
-    (task) => task.activity === 'attention' || stage(task) === 'needs-you',
-  ).length;
+  const blocked = tasks.filter((task) => stage(task) === 'needs-you').length;
   return (
     <details className={nested ? 'group-empty' : 'card inbox-group'}>
       <summary>
@@ -86,6 +85,7 @@ export function Inbox({ w, onReturn }: { w: WorkspaceState; onReturn?: () => voi
   return (
     <div className="inbox">
       <SystemIssues w={w} onReturn={onReturn} />
+      <ProjectMandates w={w} inbox />
       {items.length === 0 ? (
         <div className="card empty">
           <h2>还没有任务</h2>

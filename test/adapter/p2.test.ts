@@ -22,7 +22,7 @@ import { ToolCallId } from '@deepseek-ai/dsh-llm';
 import { Managers } from '../../src/manager.ts';
 import { DshExecution } from '../../src/dsh.ts';
 import { Store } from '../../src/store.ts';
-import { readEvidence } from '../../src/evidence.ts';
+import { collectEvidence, readEvidence } from '../../src/evidence.ts';
 import { canReviewResult, resultHeading } from '../../src/ui/work/format.ts';
 
 function fixture(
@@ -2075,6 +2075,7 @@ for (const change of ['aborted', 'replaced'] as const)
       writeFileSync(file, '原始文档');
       await f.finish(created.task.id, [file]);
       const before = f.store.taskDetail(created.task.id);
+      assert.equal(before.task.activity, 'working');
       writeFileSync(file, '已修改');
       const abort = new AbortController(),
         pending = f.call('preview', { action: 'detail', taskId: created.task.id }, abort.signal);
@@ -2085,7 +2086,10 @@ for (const change of ['aborted', 'replaced'] as const)
         change === 'aborted' ? { message: 'synthetic detail abort' } : { code: 'manager-scope' },
       );
       const after = f.store.taskDetail(created.task.id);
-      assert.deepEqual(after.task, before.task);
+      assert.deepEqual(after.task, {
+        ...before.task,
+        activity: change === 'replaced' ? null : 'working',
+      });
       assert.deepEqual(after.result, before.result);
     } finally {
       await f.close();
@@ -3281,6 +3285,163 @@ test('registered mandate tools bind both intake and amendments to current human 
     await f.close();
   }
 });
+
+for (const [phase, operation] of [
+  ['planning', 'pause'],
+  ['child review', 'close'],
+] as const) {
+  test(`authorized ${operation} stops only its detached mandate ${phase} and waits for settlement`, async (t) => {
+    const f = fixture(t, true);
+    const pump = () => (f.managers as unknown as { pump(): Promise<void> }).pump();
+    const repo = join(f.directory, 'repo');
+    mkdirSync(repo);
+    let markStarted!: (signal: AbortSignal) => void;
+    let release!: () => void;
+    const started = new Promise<AbortSignal>((resolve) => {
+      markStarted = resolve;
+    });
+    const providerDone = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const modelCalls: string[] = [];
+    Object.assign(f.ctx, {
+      llm: {
+        prepareCall: async (_route: unknown, signal: AbortSignal) => ({
+          config: {},
+          async *stream(options: { messages: { content: { text: string }[] }[] }) {
+            const input = JSON.parse(options.messages[0]!.content[0]!.text);
+            const goal = input.state?.charter.goal ?? input.goal;
+            modelCalls.push(goal);
+            if (goal === 'First project' || goal === 'First child') {
+              markStarted(signal);
+              // Keep the old request active until released, even after the cancellation signal.
+              await providerDone;
+            }
+            const text = JSON.stringify(
+              input.state
+                ? {
+                    action: 'wait',
+                    reason: 'Plan next check',
+                    criteria: ['Check result'],
+                    evidence: [],
+                    goal: 'Check result',
+                    checkAt: Date.now() + 60_000,
+                  }
+                : { verdict: 'accept', note: 'Read saved result' },
+            );
+            yield { type: 'block-start', index: 0, blockType: 'text' };
+            yield { type: 'text-delta', index: 0, text };
+            yield { type: 'block-end', index: 0, block: { type: 'text', text } };
+            yield { type: 'finish', reason: { kind: 'stop' } };
+          },
+        }),
+      },
+    });
+    const end = () => f.emit({ type: 'turn/end', data: { reason: { kind: 'completed' } } });
+    const detail = (id: string) => f.store.mandates.detail(f.bot.id, id);
+    let ownerSeq = 1;
+    async function create(goal: string): Promise<string> {
+      await f.native(`intake-${goal}`, ownerSeq++, goal);
+      const { id } = await f.nativeCall(`create-${goal}`, {
+        action: 'mandate-create',
+        charter: {
+          goal,
+          criteria: ['Check result'],
+          repositories: [repo],
+          actions: ['read'],
+          boundaries: 'Only read the synthetic project',
+        },
+      });
+      await end();
+      return id;
+    }
+    async function control(id: string, op: string, expected = detail(id).rowVersion) {
+      const userInstruction = `${op} ${id}`;
+      await f.native(`owner-${op}-${ownerSeq}`, ownerSeq++, userInstruction);
+      const result = await f.nativeResult(`control-${ownerSeq}`, {
+        action: 'mandate-control',
+        mandateId: id,
+        operation: op,
+        expectedRowVersion: expected,
+        userInstruction,
+      });
+      await end();
+      return result;
+    }
+
+    try {
+      await f.ctx.sessionController.create({
+        workspaceId: f.directory as any,
+        sessionId: f.manager.requestedSessionId as any,
+      });
+      const first = await create('First project');
+      let child: string | undefined;
+      if (phase === 'child review') {
+        child = f.store.mandates.decide(
+          f.store.mandates.pending(f.bot.id)!,
+          detail(first).rowVersion,
+          {
+            action: 'create_task',
+            reason: 'Inspect local result',
+            criteria: ['Check result'],
+            evidence: [],
+            goal: 'First child',
+            acceptance: 'Read exact result',
+            repositories: [repo],
+            actions: ['read'],
+          },
+        ).objectId!;
+        f.store.settleManagerEvent(`manager-event:created:${child}`);
+        const binding = f.store.beginBinding(
+          'bind',
+          child,
+          f.store.getTask(child).rowVersion,
+          repo,
+        );
+        f.store.confirmBinding(binding.id, binding.requestedSessionId);
+        const run = f.store.reserveRun('dispatch-first', child, f.store.getTask(child).rowVersion);
+        f.store.saveRunMessage(run.id, 'child-input', '{}');
+        assert.ok(f.store.claimDispatch(run.id));
+        f.store.inputEnqueued(run.id);
+        f.store.inputEntered(run.id, 'child-input', 1);
+        writeFileSync(join(repo, 'result.txt'), 'Inspected synthetic report');
+        f.store.workerReport(run.id, 'report', {
+          kind: 'ready',
+          summary: 'Synthetic report saved',
+          checks: 'Read the result',
+          evidence: await collectEvidence(repo, ['result.txt']),
+        });
+        f.store.settleRun(run.id);
+      }
+      await pump();
+      const signal = await started;
+      const second = await create('Second project');
+      assert.ok((await control(first, operation, detail(first).rowVersion - 1)).isError);
+      assert.ok(!(await control(second, 'pause')).isError);
+      assert.equal(signal.aborted, false);
+      assert.ok(!(await control(second, 'resume')).isError);
+      assert.ok(!(await control(first, operation)).isError);
+      assert.equal(signal.aborted, true);
+      const firstGoal = child ? 'First child' : 'First project';
+      await pump();
+      assert.deepEqual(modelCalls, [firstGoal]);
+
+      release();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await pump();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.deepEqual(modelCalls, [firstGoal, 'Second project']);
+      assert.equal(detail(second).items[0]?.kind, 'wait');
+      assert.equal(detail(first).state, operation === 'pause' ? 'paused' : 'closed');
+      assert.ok(!detail(first).items.some((item) => item.kind === 'wait'));
+      assert.equal(detail(first).pending?.attempts ?? 0, 0);
+      if (child) assert.equal(f.store.getTask(child).managerReviewed, false);
+    } finally {
+      release();
+      await f.close();
+    }
+  });
+}
 
 test('native review intake binds the complete current owner instruction and exact change before allocating a Worker', async (t) => {
   const f = fixture(t, true);

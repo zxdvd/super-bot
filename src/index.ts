@@ -150,7 +150,9 @@ export const Config = Schema.object({
     .min(1)
     .default(20)
     .description('每个 Bot 每小时自动唤醒上限；达到后记录问题并暂停自动唤醒'),
-  managerConcurrentWakes: Schema.natural().min(1).default(2).description('同时自动唤醒的 Bot 数'),
+  managerConcurrentWakes: Schema.natural()
+    .min(1)
+    .description('可选。全局同时自动唤醒的 Bot 数上限'),
   managerModel: roleModel,
   workerModel: roleModel,
 });
@@ -559,12 +561,19 @@ export async function apply(
         store.getBot(botId);
         if (payload.sessionId && store.botForSession(String(payload.sessionId))?.id !== botId)
           throw new AppError('scope', '当前会话不能查看此委托。');
+        if (endpoint === 'mandate.detail')
+          return {
+            ok: true,
+            value: store.mandates.detail(botId, requiredText(payload.id, '委托编号', 200)),
+          };
+        const view = payload.view;
+        if (view !== undefined && view !== 'active' && view !== 'all')
+          throw new AppError('invalid-input', '无效的项目委托视图。');
         return {
           ok: true,
-          value:
-            endpoint === 'mandate.list'
-              ? store.mandates.list(botId)
-              : store.mandates.detail(botId, requiredText(payload.id, '委托编号', 200)),
+          value: view
+            ? store.mandates.overview(botId, view === 'active')
+            : store.mandates.list(botId),
         };
       }
       if (endpoint === 'task.list')

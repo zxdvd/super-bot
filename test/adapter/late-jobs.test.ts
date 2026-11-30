@@ -230,7 +230,7 @@ test('late Job waiting, pause and a claimable receipt agree across work views wi
     }) as MirrorDetail;
     for (const task of [detail.task, item, listed, mirrored.task]) {
       assert.equal(task.activity, activity);
-      assert.equal(stage(task), 'waiting');
+      assert.equal(stage(task), activity === 'working' ? 'running' : 'waiting');
       assert.equal(stageText(task), activity === 'working' ? '等待自动跟进' : '已暂停');
       assert.equal(workGroup(task), 'doing');
     }

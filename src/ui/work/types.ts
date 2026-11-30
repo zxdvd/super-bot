@@ -21,8 +21,10 @@ import type {
 import type { RecoveryCheck } from '../../read-only-recovery.ts';
 import type { WorkStage } from '../../work-stage.ts';
 import type { ReleaseReceipt } from '../../gitlab-release.ts';
+import type { Mandates } from '../../store/mandates.ts';
 
 export type AuditEvent = { id: number; kind: string; data: string; createdAt: number };
+export type MandateDetail = ReturnType<Mandates['detail']>;
 export type VisibleResult = Result &
   Partial<Pick<DeliveredResult, 'links' | 'deliveryText' | 'primaryLink'>>;
 export type Detail = {
@@ -38,14 +40,7 @@ export type Detail = {
     lastActivityAt?: number | null;
     staleAt?: number | null;
   } | null;
-  mandate?: {
-    goal: string;
-    state: string;
-    progress?: string;
-    next?: string;
-    checkAt?: number | null;
-    condition?: { project: string; number: number };
-  };
+  mandate?: ReturnType<Mandates['summary']>;
   task: Task;
   binding: Binding | null;
   bindingHistory: Binding[];

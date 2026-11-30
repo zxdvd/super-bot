@@ -285,7 +285,10 @@ export class Managers {
   >();
   private creating = new Map<string, Promise<ManagerBinding>>();
   private botWrites = new Map<string, { payload: string; promise: Promise<Bot> }>();
-  private waking = new Map<string, Promise<void>>();
+  private waking = new Map<
+    string,
+    { done: Promise<void>; mandate?: { id: string; stop: AbortController } }
+  >();
   private finishing = new Map<string, Promise<void>>();
   private recoveryScopes = new Map<string, { taskId: string; messageId: string }>();
   private deliveryScopes = new Map<string, { taskId: string; resultId: string; review?: true }>();
@@ -1290,7 +1293,7 @@ export class Managers {
       }
       const result = this.store.mandates.control(
         bot.id,
-        requiredText(data.mandateId, '委托编号'),
+        id,
         Number(data.expectedRowVersion),
         source,
         {
@@ -1299,6 +1302,12 @@ export class Managers {
           ...(data.charter ? { charter: data.charter } : {}),
         },
       );
+      if (data.operation === 'pause' || data.operation === 'close') {
+        const wake = this.waking.get(bot.id)?.mandate;
+        // A replayed pause receipt may precede a later resume and a new wake.
+        if (wake?.id === id && this.store.mandates.detail(bot.id, id).state === result.state)
+          wake.stop.abort();
+      }
       if (['revise', 'revoke', 'close'].includes(String(data.operation))) {
         for (const child of this.store.mandates.detail(bot.id, id).children) {
           if (this.store.taskClose(child.id))
@@ -3893,8 +3902,14 @@ export class Managers {
       : 'Call deliver with this taskId, resultId and a short outcome in text.';
     return `Finish this handoff in the original conversation. ${status} ${register} In the final visible reply report only the outcome and any needed decision. Super Bot adds the exact result entry. Use detail.progress.reload for any code load claim.${savedText}`;
   }
-  private async reviewChild(event: ManagerEvent, agent: Agent, manager: ManagerBinding) {
+  private async reviewChild(
+    event: ManagerEvent,
+    agent: Agent,
+    manager: ManagerBinding,
+    signal: AbortSignal,
+  ) {
     try {
+      signal.throwIfAborted();
       const { task, result, binding } = this.store.taskDetail(event.taskId!);
       if (!task.mandateId || !result || !binding) return;
       const route = selectedModel(this.ctx, agent) ?? agent.model?.current?.();
@@ -3910,11 +3925,11 @@ export class Managers {
         );
         return;
       }
-      const signal = this.mandateStop.signal;
       this.store.note('manager.wake', task.id, { botId: task.botId, eventId: event.id });
       let judgment: { verdict: 'accept' | 'human' | 'rework'; note: string };
       try {
         const files = await previewEvidence(binding.cwd, result.evidence);
+        signal.throwIfAborted();
         judgment = files.some((f) => f.truncated)
           ? { verdict: 'human', note: '成果超过全文预览范围，请核对关联文件。' }
           : await reviewMandateChild(
@@ -3954,7 +3969,7 @@ export class Managers {
       );
       this.store.settleManagerEvent(event.id);
     } catch (error) {
-      if (!this.closed)
+      if (!this.closed && !signal.aborted)
         this.store.deferManagerEvent(
           event.id,
           error instanceof Error ? error.message : '验收待重试。',
@@ -3962,12 +3977,12 @@ export class Managers {
         );
     }
   }
-  private mandateStop = new AbortController();
-  private async evaluateMandate(fact: MandateFact, manager: ManagerBinding) {
+  private async evaluateMandate(fact: MandateFact, manager: ManagerBinding, signal: AbortSignal) {
     const ledger = this.store.mandates;
     const now = Date.now();
     let snapshotVersion: number | undefined;
     try {
+      signal.throwIfAborted();
       const available = this.store.managerWakeAvailableAt(fact.botId);
       if (
         this.store.managerWakeCount(fact.botId, now - 3600000) >=
@@ -3977,6 +3992,7 @@ export class Managers {
         return;
       }
       const resolved = await this.ctx.sessionController.resolveAgent(SessionId(manager.sessionId!));
+      signal.throwIfAborted();
       if ('error' in resolved) throw Error('管理会话暂不可用。');
       const agent = resolved.agent,
         route = selectedModel(this.ctx, agent) ?? agent.model?.current?.();
@@ -3985,7 +4001,6 @@ export class Managers {
       const snapshot = ledger.detail(fact.botId, fact.mandateId);
       snapshotVersion = snapshot.rowVersion;
       this.store.note('manager.wake', null, { botId: fact.botId, eventId: fact.id });
-      const signal = this.mandateStop.signal;
       const d = await planMandate(
         this.ctx,
         agent,
@@ -3996,10 +4011,12 @@ export class Managers {
         signal,
       );
       for (const child of snapshot.children) {
+        signal.throwIfAborted();
         if (child.result && d.evidence.includes(child.result.id)) {
           try {
             await this.execution.verifyResult(child.id, child.result.id);
           } catch (error) {
+            signal.throwIfAborted();
             if (this.invalidMandateEvidence(error)) {
               ledger.invalidateResult(
                 fact.botId,
@@ -4019,8 +4036,8 @@ export class Managers {
       this.checkMandateSources(fact.botId, fact.mandateId);
       ledger.decide(fact, snapshot.rowVersion, d);
     } catch (error) {
+      if (this.closed || signal.aborted) return;
       if (
-        !this.closed &&
         snapshotVersion !== undefined &&
         fact.attempts >= 2 &&
         ((error instanceof AppError && error.code === 'mandate-invalid') ||
@@ -4029,13 +4046,23 @@ export class Managers {
         ledger.reportInvalidPlan(fact, snapshotVersion, error.message);
         return;
       }
-      if (!this.closed)
-        ledger.retry(
-          fact.id,
-          error instanceof Error ? error.message : '评估暂不可用。',
-          Date.now() + Math.min(900000, 30000 * 2 ** Math.min(fact.attempts, 5)),
-        );
+      ledger.retry(
+        fact.id,
+        error instanceof Error ? error.message : '评估暂不可用。',
+        Date.now() + Math.min(900000, 30000 * 2 ** Math.min(fact.attempts, 5)),
+      );
     }
+  }
+  private wakeMandate(
+    botId: string,
+    mandateId: string,
+    run: (signal: AbortSignal) => Promise<void>,
+  ): void {
+    const stop = new AbortController();
+    const done = Promise.resolve()
+      .then(() => run(stop.signal))
+      .finally(() => this.waking.delete(botId));
+    this.waking.set(botId, { done, mandate: { id: mandateId, stop } });
   }
   private monitorWake(botId: string, eventId: string, agent: Agent, message: UserMessage): void {
     const done = agent
@@ -4052,7 +4079,7 @@ export class Managers {
           this.recoveryScopes.delete(agent.id);
         this.waking.delete(botId);
       });
-    this.waking.set(botId, done);
+    this.waking.set(botId, { done });
   }
   private async pump(): Promise<void> {
     if (this.closed || this.pumping) return;
@@ -4060,6 +4087,9 @@ export class Managers {
     if (!leave) return;
     this.pumping = true;
     try {
+      const { managerConcurrentWakes, managerWakesPerHour } = runtimeLimits(this.options);
+      const wakeFull = () =>
+        managerConcurrentWakes !== undefined && this.waking.size >= managerConcurrentWakes;
       for (const bot of this.store.managerOrder()) {
         let retryEventId: string | undefined, problemEventId: string | undefined;
         if (this.closed) break;
@@ -4094,12 +4124,10 @@ export class Managers {
           let event = this.nextManagerEvent(bot.id);
           if (!event) {
             const fact = this.store.mandates.pending(bot.id);
-            if (fact && this.waking.size < runtimeLimits(this.options).managerConcurrentWakes) {
-              const work = this.evaluateMandate(fact, manager).finally(() =>
-                this.waking.delete(bot.id),
+            if (fact && !wakeFull())
+              this.wakeMandate(bot.id, fact.mandateId, (signal) =>
+                this.evaluateMandate(fact, manager, signal),
               );
-              this.waking.set(bot.id, work);
-            }
             continue;
           }
           const proposed = JSON.parse(event.payload);
@@ -4131,8 +4159,6 @@ export class Managers {
             this.store.settleManagerEvent(event.id);
             continue;
           }
-          const wakeFull = () =>
-            this.waking.size >= runtimeLimits(this.options).managerConcurrentWakes;
           if (
             wakeFull() &&
             !event.id.startsWith('manager-event:stage-ready:') &&
@@ -4218,10 +4244,10 @@ export class Managers {
               !this.store.mandates.deliverEach(child) &&
               !child.managerReviewed
             ) {
-              const review = this.reviewChild(event, agent, manager).finally(() =>
-                this.waking.delete(bot.id),
+              if (wakeFull()) continue;
+              this.wakeMandate(bot.id, child.mandateId, (signal) =>
+                this.reviewChild(event, agent, manager, signal),
               );
-              this.waking.set(bot.id, review);
               continue;
             }
           }
@@ -4309,8 +4335,9 @@ export class Managers {
             continue;
           }
           if (wakeFull()) continue;
-          const wakeLimit = runtimeLimits(this.options).managerWakesPerHour;
-          if (this.store.managerWakeCount(bot.id, Date.now() - 60 * 60 * 1000) >= wakeLimit) {
+          if (
+            this.store.managerWakeCount(bot.id, Date.now() - 60 * 60 * 1000) >= managerWakesPerHour
+          ) {
             // Deduplicated by message: recorded once until a later successful wake clears it.
             if (event)
               this.store.deferManagerEvent(
@@ -4321,7 +4348,7 @@ export class Managers {
             const delivery = JSON.parse(event.payload).deliveryOnly;
             this.store.managerProblem(
               bot.id,
-              `最近一小时自动唤醒已达 ${wakeLimit} 次上限，通知已保留、暂停自动唤醒；可打开 Bot 对话处理，或调整 managerWakesPerHour。`,
+              `最近一小时自动唤醒已达 ${managerWakesPerHour} 次上限，通知已保留、暂停自动唤醒；可打开 Bot 对话处理，或调整 managerWakesPerHour。`,
               delivery ? event.id : undefined,
             );
             continue;
@@ -4455,14 +4482,17 @@ export class Managers {
   }
   async dispose(): Promise<void> {
     this.closed = true;
-    this.mandateStop.abort();
+    for (const { mandate } of this.waking.values()) mandate?.stop.abort();
     if (this.timer) clearInterval(this.timer);
     for (const scope of this.scopes.values()) scope.retire();
     await Promise.allSettled([...this.botWrites.values()].map((write) => write.promise));
     for (const { agent } of this.scopes.values())
       if (agent.status === 'running') agent.cancel({ kind: 'disposed' }, { keepInbox: true });
     await Promise.allSettled([...this.scopes.values()].map(({ agent }) => agent.whenIdle()));
-    await Promise.allSettled([...this.finishing.values(), ...this.waking.values()]);
+    await Promise.allSettled([
+      ...this.finishing.values(),
+      ...[...this.waking.values()].map(({ done }) => done),
+    ]);
     for (const scope of this.scopes.values()) scope.release();
     this.scopes.clear();
     this.recoveryScopes.clear();

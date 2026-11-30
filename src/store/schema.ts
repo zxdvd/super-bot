@@ -52,6 +52,7 @@ function migrateLedger(db: DatabaseSync, fromVersion: number): void {
       ) WHERE kind='manager.delivered' AND json_type(data,'$.resultId')='text';
       CREATE INDEX IF NOT EXISTS events_settled_task ON events(taskId) WHERE kind='run.settled';
       CREATE TABLE IF NOT EXISTS inputs (id TEXT PRIMARY KEY, taskId TEXT NOT NULL REFERENCES tasks(id), kind TEXT NOT NULL, content TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'accepted', createdAt INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS inputs_pending_task ON inputs(taskId) WHERE kind!='goal' AND state IN ('accepted','enqueued','unknown');
       CREATE TABLE IF NOT EXISTS attentions (id TEXT PRIMARY KEY, taskId TEXT NOT NULL REFERENCES tasks(id), kind TEXT NOT NULL, question TEXT NOT NULL, taskRevision INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'open', createdAt INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS attentions_task_state ON attentions(taskId,state);
       CREATE TABLE IF NOT EXISTS outbox (id TEXT PRIMARY KEY, kind TEXT NOT NULL, taskId TEXT REFERENCES tasks(id), payload TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, createdAt INTEGER NOT NULL);
@@ -60,6 +61,7 @@ function migrateLedger(db: DatabaseSync, fromVersion: number): void {
           AND json_extract(payload,'$.nativeDelivery')=1;
       CREATE INDEX IF NOT EXISTS outbox_feishu_delivery_due ON outbox(createdAt,id)
         WHERE kind='feishu.delivery' AND state IN ('pending','sending');
+      CREATE INDEX IF NOT EXISTS outbox_manager_task ON outbox(taskId,state) WHERE kind='manager.notify';
       CREATE TABLE IF NOT EXISTS bindings (
         id TEXT PRIMARY KEY, taskId TEXT NOT NULL REFERENCES tasks(id), generation INTEGER NOT NULL,
         taskRevision INTEGER NOT NULL, requestedSessionId TEXT NOT NULL UNIQUE, sessionId TEXT,
@@ -77,6 +79,7 @@ function migrateLedger(db: DatabaseSync, fromVersion: number): void {
       CREATE TABLE IF NOT EXISTS run_turns (runId TEXT PRIMARY KEY REFERENCES runs(id),turn INTEGER,startSeq INTEGER,inputSeq INTEGER,endSeq INTEGER,endKind TEXT,quiet INTEGER NOT NULL DEFAULT 0,reportId TEXT);
       CREATE UNIQUE INDEX IF NOT EXISTS runs_active_task ON runs(taskId) WHERE finishedAt IS NULL;
       CREATE UNIQUE INDEX IF NOT EXISTS runs_active_session ON runs(sessionId) WHERE finishedAt IS NULL;
+      CREATE INDEX IF NOT EXISTS runs_task_created ON runs(taskId,createdAt);
       CREATE TABLE IF NOT EXISTS resources (runId TEXT PRIMARY KEY REFERENCES runs(id));
       CREATE TABLE IF NOT EXISTS reports (id TEXT PRIMARY KEY,runId TEXT NOT NULL REFERENCES runs(id),kind TEXT NOT NULL,data TEXT NOT NULL,createdAt INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS reports_run ON reports(runId);
@@ -99,6 +102,7 @@ function migrateLedger(db: DatabaseSync, fromVersion: number): void {
         nextCheckAt INTEGER
       );
       CREATE INDEX IF NOT EXISTS gitlab_release_due ON gitlab_release_receipts(nextCheckAt) WHERE nextCheckAt IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS gitlab_release_task ON gitlab_release_receipts(taskId);
       CREATE TABLE IF NOT EXISTS gitlab_release_claims (
         target TEXT PRIMARY KEY, runId TEXT NOT NULL REFERENCES runs(id), at INTEGER NOT NULL
       );
@@ -110,6 +114,7 @@ function migrateLedger(db: DatabaseSync, fromVersion: number): void {
         PRIMARY KEY(resultId,fileIndex)
       ) STRICT;
       CREATE TABLE IF NOT EXISTS reviews (id TEXT PRIMARY KEY,resultId TEXT NOT NULL REFERENCES results(id),actor TEXT NOT NULL,verdict TEXT NOT NULL,note TEXT NOT NULL,createdAt INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS reviews_result_actor ON reviews(resultId,actor);
       CREATE TABLE IF NOT EXISTS managers (id TEXT PRIMARY KEY,botId TEXT NOT NULL REFERENCES bots(id),generation INTEGER NOT NULL,configRevision INTEGER NOT NULL,requestedSessionId TEXT NOT NULL UNIQUE,sessionId TEXT UNIQUE,cwd TEXT NOT NULL,state TEXT NOT NULL,createdAt INTEGER NOT NULL,UNIQUE(botId,generation));
       CREATE UNIQUE INDEX IF NOT EXISTS managers_active ON managers(botId) WHERE state!='released';
       CREATE TABLE IF NOT EXISTS waits (taskId TEXT PRIMARY KEY REFERENCES tasks(id),createdAt INTEGER NOT NULL,seq INTEGER NOT NULL);

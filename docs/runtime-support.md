@@ -1,6 +1,6 @@
 # 当前运行能力与降级
 
-当前支持 DSH Web `0.2.2-rc.1`、`0.2.2-rc.5`，Node 最低 `24.9.0`。仓库 SDK 锁定 Web `rc.1`，当前完整检查使用 Node `24.22.1`。隔离 Web `rc.5` 及 macOS Desktop `rc.5` 原生 Host 分别在 Node `24.22.1` 和 Desktop 内置 `24.21.0` 上运行。下表包含既有 files 与 Full Access 的分阶段验证记录。独立探针用确定性模型验证宿主契约，真实模型试用与个人验收状态见 [README](../README.md)。
+当前支持 DSH Web `0.2.2-rc.1`、`0.2.2-rc.5`，Node 最低 `24.9.0`。仓库 SDK 锁定 Web `rc.1`，当前完整检查使用 Node `24.22.1`。隔离 Web `rc.5` 及 macOS Desktop `rc.5` 原生 Host 分别在 Node `24.22.1` 和 Desktop 内置 `24.21.0` 上运行。当前提交的核心与适配测试结果可通过 `npm run check` 复验，宿主相关测试会报告本机跳过项。下表包含既有 files 与 Full Access 的分阶段验证记录。独立探针用确定性模型验证宿主契约，真实模型试用与个人验收状态见 [README](../README.md)。
 
 | 能力 | 当前结果 | 产品行为与证据 |
 | --- | --- | --- |
@@ -23,7 +23,7 @@
 | 普通停止与未知停止 | 已验证 | cancel 回执不算结束；真实 10 秒不响应取消转恢复；迟到收敛不伪造成功。`smoke:execution`、`smoke-stop-timeout.mjs` |
 | 执行结论 | 本地与只读镜像已验证 | 收尾回执和最终报告相符时，列表、详情和审计显示「任务受阻」或「执行失败」。明确登记了观察条件的阶段可以显示「等待外部条件」。旧账本可直接读取。 |
 | Worker 预算 | Full Access 不附加预算；files 已验证 | 以下只适用于旧 files 模式：每 Run 最多 40 步或 10 分钟；实际 40 步和 600,026 ms 计时通过。预算后暂停并核对，不自动重试。`smoke-budget.mjs` |
-| Manager 约束 | 已验证 | 单 Bot 一轮，全局默认两轮。files 模式每轮最多 12 步，Full Access 模式每轮最多 24 步。`smoke-manager-budget.mjs` 验证 12 步、每小时 20 次唤醒及换会话保留额度。`smoke-manager-capacity.mjs` 验证两轮占位、第三轮排队与释放后进入。[REQ-011 宿主验收](../specs/changes/2026-11-chat-task-continuity/req-011.md)记录了超过五分钟的原聊天交付和重启后的收尾。 |
+| Manager 约束 | 已验证 | 每个 Bot 同时一个自动管理轮次，不同 Bot 默认可以独立唤醒。files 模式每轮最多 12 步，Full Access 模式每轮最多 24 步。`smoke-manager-budget.mjs` 验证 12 步、每小时 20 次唤醒及换会话保留额度。`smoke-manager-completion.mjs` 的 `isolation` 场景检查两个 Bot 等待时第三个仍可交付，`capacity` 场景检查显式设置两轮上限后，停止其中一轮即可让第三个 Bot 进入。[REQ-011 宿主验收](../specs/changes/2026-11-chat-task-continuity/req-011.md)记录了超过五分钟的原聊天交付和重启后的收尾。 |
 | Manager 迟到命令 | 已验证 | 用户已修改目标时，旧派工不能启动 Worker。用户明确暂停自动管理后，迟到的派工或验收不能生效。`smoke-manager-stale.mjs` |
 | Manager 更换回执 | 已验证 | 重试只对应原准备代数；配置变化后的新 Manager 不被旧请求选择模型。首次继承在原生解析后重新核对当前身份。`smoke-manager-lifecycle.mjs`、5 项适配层回归 |
 | Worker 并发 | 按 Bot 独立计数，默认各 5 个 | 在 Bot 的「工作 → 设置与维护 → Worker 并发」修改上限。使用 `node scripts/smoke-bot-capacity.mjs` 验证两个 Bot 同时各占 5 个名额、排队和调额补位。浏览器参数与飞书烟测相同。 |
@@ -60,7 +60,7 @@ files 模式目录限制是应用层约束，不是操作系统沙箱。Full Acc
 
 `/api/super-bot-file` 是宿主认证下的只读成果入口，仅按 resultId 与文件索引查询账本；无任意路径参数。返回前核对实际文件哈希与大小，单文件保持 10 MiB 上限。聊天交付链接可直接进入对应任务详情，下载文件不会接受成果。
 
-`npm run smoke:chat` 在真实隔离宿主上使用无网络确定性模型验证完整链路；不是语言理解或成果质量评测。2026-11-07 聊天增量基线为 52 项核心、16 项适配测试及 11 项真实宿主契约通过；截至 2026-11-09，源码检查为 65 项核心、120 项适配测试通过，typecheck/build 通过。真实模型过程见[第三轮记录](dogfooding-2026-11-08.md)与[侧栏整理记录](dogfooding-sidebar-2026-11-09.md)；Desktop、任意外部服务与完整产品体验仍未验收。
+`npm run smoke:chat` 在真实隔离宿主上使用无网络确定性模型验证完整链路；不是语言理解或成果质量评测。真实模型过程见[第三轮记录](dogfooding-2026-11-08.md)与[侧栏整理记录](dogfooding-sidebar-2026-11-09.md)。各端当前验证范围见上表。
 
 ### 持久 Run 恢复（schema 9）
 

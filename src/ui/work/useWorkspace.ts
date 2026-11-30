@@ -1,11 +1,12 @@
 /** All Workspace state, the polling loop and guarded mutations. Views receive the returned object read-only. */
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { Bot, TaskInboxPage, TaskPage, WorkspaceStatus } from '../../model.ts';
+import type { MandateListItem } from '../../mandate.ts';
 import { ownerLabel, type MirrorDetail, type MirrorSelection } from '../../mirror.ts';
 import type { BackupInfo } from '../../backups.ts';
 import { parseWorkLink, workUrl, type WorkLink } from '../../work-links.ts';
 import type { WorkspaceApi } from './api.ts';
-import type { Detail, FormKind, ManagerInfo } from './types.ts';
+import type { Detail, FormKind, ManagerInfo, MandateDetail } from './types.ts';
 import {
   forgetView,
   markSeen,
@@ -33,6 +34,12 @@ export interface WorkspaceProps {
 }
 export const PAGE_SIZE = 25;
 export type Page = TaskPage & Partial<Pick<TaskInboxPage, 'truncated' | 'reviewTotal'>>;
+type MandateSnapshot = {
+  key: string;
+  items?: MandateListItem[];
+  detail?: MandateDetail;
+  error?: string;
+};
 const ACTIVE = ['queued', 'running', 'stopping', 'approval'];
 
 async function existing<T>(query: Promise<T>): Promise<T | undefined> {
@@ -83,6 +90,11 @@ export function useWorkspace({
   const [seen, setSeen] = useState(() => (mirror ? {} : seenResults()));
   const [now, setNow] = useState(Date.now);
   const [selected, setSelected] = useState(restored?.selected ?? initialLink?.taskId ?? '');
+  const [mandateId, setMandateId] = useState(restored?.mandateId ?? '');
+  const [mandateData, setMandateData] = useState<MandateSnapshot>();
+  const requestedMandate = view === 'mandates' ? mandateId : '';
+  const mandateKey = `${botId}:${sessionId ?? ''}:${view}:${requestedMandate}`;
+  const mandates = mandateData?.key === mandateKey ? mandateData : undefined;
   const [loaded, setDetail] = useState<Detail>();
   const [remoteDetail, setRemoteDetail] = useState<MirrorDetail>();
   const mirrorDetail =
@@ -111,11 +123,34 @@ export function useWorkspace({
   useLayoutEffect(() => {
     if (botId && !mirror && (!sessionId || api.currentSession?.() === sessionId)) {
       rememberView(
-        { botId, selected, query, filter, offset, view, href: link && workUrl(link), linkSource },
+        {
+          botId,
+          selected,
+          mandateId,
+          query,
+          filter,
+          offset,
+          view,
+          href: link && workUrl(link),
+          linkSource,
+        },
         sessionId,
       );
     }
-  }, [api, botId, selected, query, filter, offset, sessionId, view, mirror, link, linkSource]);
+  }, [
+    api,
+    botId,
+    selected,
+    mandateId,
+    query,
+    filter,
+    offset,
+    sessionId,
+    view,
+    mirror,
+    link,
+    linkSource,
+  ]);
   const showingCurrentResult =
     !link ||
     link.kind === 'task' ||
@@ -140,6 +175,7 @@ export function useWorkspace({
     setFilter(view?.filter ?? '');
     setQuery(view?.query ?? '');
     setSelected(view?.selected ?? '');
+    setMandateId(view?.mandateId ?? '');
     setLink(view && savedLink(view));
   };
 
@@ -210,6 +246,8 @@ export function useWorkspace({
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     let failures = 0;
+    let nextMandateRead = 0;
+    let mandateReading = false;
     const signal = controller.signal;
     const current = () => !signal.aborted && (!sessionId || api.currentSession?.() === sessionId);
     const unsubscribe =
@@ -245,6 +283,49 @@ export function useWorkspace({
       ...(sessionId ? { sessionId } : {}),
       ...(link?.kind === 'result' ? { resultId: link.resultId } : {}),
     };
+    async function pollMandates() {
+      if (
+        !botId ||
+        (view !== 'inbox' && view !== 'mandates') ||
+        mandateReading ||
+        Date.now() < nextMandateRead
+      )
+        return;
+      mandateReading = true;
+      nextMandateRead = Date.now() + 5000;
+      const scope = { botId, ...(sessionId && { sessionId }) };
+      try {
+        const data = requestedMandate
+          ? {
+              detail: await api.call<MandateDetail>(
+                'mandate.detail',
+                { ...scope, id: requestedMandate },
+                signal,
+              ),
+            }
+          : {
+              items: await api.call<MandateListItem[]>(
+                'mandate.list',
+                { ...scope, view: view === 'inbox' ? 'active' : 'all' },
+                signal,
+              ),
+            };
+        if (current()) setMandateData({ key: mandateKey, ...data });
+      } catch (cause) {
+        if (!current()) return;
+        const error = cause instanceof Error ? cause.message : '暂时无法读取项目委托。';
+        const code = cause instanceof Error && 'code' in cause ? cause.code : undefined;
+        setMandateData((previous) => ({
+          ...(previous?.key === mandateKey && code !== 'scope' && code !== 'not-found'
+            ? previous
+            : {}),
+          key: mandateKey,
+          error,
+        }));
+      } finally {
+        mandateReading = false;
+      }
+    }
     async function pull() {
       if (!current()) return;
       let cadence = 5000;
@@ -252,11 +333,12 @@ export function useWorkspace({
         timer = setTimeout(pull, 5000);
         return;
       }
+      void pollMandates();
       try {
         const [s, b, p, d, m] = await Promise.all([
           api.call<WorkspaceStatus>('status', {}, signal),
           api.call<Bot[]>('bot.list', {}, signal),
-          botId
+          botId && view !== 'mandates'
             ? existing(
                 view === 'list'
                   ? api.call<TaskPage>('task.list', listQuery, signal)
@@ -314,7 +396,21 @@ export function useWorkspace({
       clearTimeout(timer);
       if (unsubscribe) unsubscribe();
     };
-  }, [api, botId, selected, query, filter, offset, refresh, view, link, sessionId, mirror]);
+  }, [
+    api,
+    botId,
+    selected,
+    query,
+    filter,
+    offset,
+    refresh,
+    view,
+    link,
+    sessionId,
+    mirror,
+    requestedMandate,
+    mandateKey,
+  ]);
 
   async function mutate<T>(
     action: string,
@@ -401,16 +497,24 @@ export function useWorkspace({
     setForm(null);
     setError('');
   };
+  const selectMandate = (id: string) => {
+    deselect();
+    setViewState('mandates');
+    setMandateId(id);
+    setForm(null);
+    setError('');
+    scroller.current?.scrollTo({ top: 0 });
+  };
   const resetView = (next: { filter?: string; query?: string; offset?: number }) => {
     if (next.filter !== undefined) setFilter(next.filter);
     if (next.query !== undefined) setQuery(next.query);
     setOffset(next.offset ?? 0);
     deselect();
   };
-  /** Switching views keeps the open task; leaving for settings closes it. */
+  /** Switching among task views keeps the selected task. */
   const setView = (next: WorkView) => {
     setViewState(next);
-    if (next === 'settings') deselect();
+    if (next === 'settings' || next === 'mandates') deselect();
     setForm((current) => (current === 'bot' || current === 'bot-edit' ? current : null));
     if (next === 'list') setOffset(0);
   };
@@ -432,6 +536,8 @@ export function useWorkspace({
     status,
     page,
     selected,
+    mandateId,
+    mandates,
     detail,
     link,
     missingLink,
@@ -460,6 +566,7 @@ export function useWorkspace({
     mutate,
     pickBot,
     select,
+    selectMandate,
     deselect,
     resetView,
     setOffset,

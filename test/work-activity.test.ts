@@ -4,8 +4,10 @@ import { Store } from '../src/store.ts';
 import { botWorkSummaries } from '../src/work-activity.ts';
 import type { MirrorDetail } from '../src/mirror.ts';
 import { readLocalMirror } from '../src/mirror-queries.ts';
+import { activityLabel } from '../src/ui/work/activity.tsx';
 import {
   canStartTask,
+  boardGroups,
   eventTitle,
   inboxGroups,
   auditEventMessage,
@@ -34,8 +36,12 @@ function readyResult(
     '/synthetic/activity',
   );
   store.confirmBinding(binding.id, binding.requestedSessionId);
-  const version = () => store.getTask(task.id).rowVersion;
-  const run = store.reserveRun(`run:${goal}`, task.id, version());
+  return { task, ...finishResult(store, task.id, goal) };
+}
+
+function finishResult(store: Store, taskId: string, key: string) {
+  const version = () => store.getTask(taskId).rowVersion;
+  const run = store.reserveRun(`run:${key}`, taskId, version());
   store.saveRunMessage(run.id, 'worker', '{}');
   store.claimDispatch(run.id);
   store.inputEntered(run.id, 'worker', 1);
@@ -47,8 +53,209 @@ function readyResult(
   });
   store.settleRun(run.id);
   assert.ok(resultId);
-  return { task, version, resultId, eventId: `manager-event:delivery:${resultId}` };
+  return { version, resultId, eventId: `manager-event:delivery:${resultId}` };
 }
+
+test('work views share the next actor without changing lifecycle filters', (t) => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const bot = store.createBot('bot', { name: 'Work views', instructions: 'Synthetic only' });
+  const manager = store.beginManager('manager', bot.id, '/synthetic/manager');
+  store.confirmManager(manager.id, manager.requestedSessionId);
+  const automatic = readyResult(store, bot.id, 'Automatic review', 'bot');
+  const human = readyResult(store, bot.id, 'Human review');
+  const task = (id: string) => store.getTask(id);
+  const check = (
+    id: string,
+    state: 'working' | 'attention' | 'review' | null,
+    column: 'running' | 'needs-you' | 'review' | 'done',
+    label: string,
+  ) => {
+    const inbox = store.taskInbox(bot.id);
+    const list = store.listTasks({ botId: bot.id, lifecycle: task(id).lifecycle });
+    const row = inbox.items.find((item) => item.id === id)!;
+    const listed = list.items.find((item) => item.id === id)!;
+    const mirrored = readLocalMirror(store, { op: 'detail', id, botId: bot.id }) as MirrorDetail;
+    const views = [row, listed, store.taskDetail(id).task, mirrored.task];
+    for (const view of views) {
+      assert.equal(view.activity, state);
+      assert.equal(stageText(view), label);
+    }
+    assert.equal(
+      boardGroups(inbox.items)[column].some((item) => item.id === id),
+      true,
+    );
+    const inboxGroup = {
+      running: 'active',
+      'needs-you': 'attention',
+      review: 'review',
+      done: 'recent',
+    } as const;
+    assert.equal(
+      inboxGroups(inbox.items, row.deliveredAt ? { [id]: row.deliveredAt } : {}, Date.now())[
+        inboxGroup[column]
+      ].some((item) => item.id === id),
+      true,
+    );
+    assert.equal(
+      workGroup(listed),
+      state === 'working' ? 'doing' : state === 'attention' ? 'needs-you' : 'delivered',
+    );
+  };
+  check(automatic.task.id, 'working', 'running', 'Bot 正在验收');
+  check(human.task.id, 'working', 'running', 'Bot 正在验收');
+
+  store.managerReview(
+    'accept',
+    bot.id,
+    automatic.task.id,
+    automatic.version(),
+    automatic.resultId,
+    'accept',
+    'Verified',
+  );
+  store.managerReview(
+    'send-human',
+    bot.id,
+    human.task.id,
+    human.version(),
+    human.resultId,
+    'human',
+    'Owner decision',
+  );
+  check(automatic.task.id, 'working', 'running', 'Bot 正在交付');
+  check(human.task.id, 'working', 'running', 'Bot 正在交付');
+  for (const ready of [automatic, human]) {
+    store.managerDeliver(
+      `deliver:${ready.resultId}`,
+      bot.id,
+      manager.requestedSessionId,
+      `call:${ready.resultId}`,
+      { taskId: ready.task.id, resultId: ready.resultId, text: '已回读成果。' },
+    );
+    assert.equal(store.managerDeliveryUncertain(ready.eventId), true);
+    check(ready.task.id, 'attention', 'needs-you', '交付待核对');
+    store.managerNotificationDelivered(ready.eventId, manager.requestedSessionId, {
+      turn: 1,
+      seq: 2,
+      endSeq: 3,
+      messageId: 'visible',
+    });
+  }
+  check(automatic.task.id, null, 'done', '已完成');
+  check(human.task.id, 'review', 'review', '待你验收');
+  const summary = botWorkSummaries(store.db)[0]!;
+  const { working, attention, review } = summary;
+  assert.deepEqual({ working, attention, review }, { working: 0, attention: 0, review: 1 });
+  assert.equal(activityLabel(summary), '');
+  assert.deepEqual(
+    inboxGroups(store.taskInbox(bot.id).items, {}, Date.now())
+      .fresh.map(({ id }) => id)
+      .sort(),
+    [automatic.task.id, human.task.id].sort(),
+  );
+});
+
+test('a superseded result delivery cannot block current work or resurface after completion', (t) => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const bot = store.createBot('bot', { name: 'Current delivery', instructions: 'Synthetic only' });
+  const manager = store.beginManager('manager', bot.id, '/synthetic/manager');
+  store.confirmManager(manager.id, manager.requestedSessionId);
+  const prior = readyResult(store, bot.id, 'Revise', 'bot');
+  const id = prior.task.id;
+  store.managerReview(
+    'human-review',
+    bot.id,
+    id,
+    prior.version(),
+    prior.resultId,
+    'human',
+    'Verify the output',
+  );
+  assert.equal(store.managerDeliveryUncertain(prior.eventId), true);
+  // An older notice can already be at the readback limit when the owner asks for rework.
+  store.db
+    .prepare("UPDATE outbox SET payload=json_set(payload,'$.reconcileAttempts',3) WHERE id=?")
+    .run(prior.eventId);
+  store.rejectResult('rework', id, prior.version(), prior.resultId, 'Add missing evidence');
+  assert.equal(store.taskDetail(id).task.activity, 'working');
+  assert.equal(store.taskInbox(bot.id).items[0]?.activity, 'working');
+  const current = finishResult(store, id, 'current');
+  assert.equal(stageText(store.taskDetail(id).task), 'Bot 正在验收');
+  store.managerReview(
+    'bot-review',
+    bot.id,
+    id,
+    current.version(),
+    current.resultId,
+    'accept',
+    'Verified',
+  );
+  store.managerDeliver('send-current', bot.id, manager.requestedSessionId, 'call-current', {
+    taskId: id,
+    resultId: current.resultId,
+    text: 'Updated result',
+  });
+  store.managerNotificationDelivered(current.eventId, manager.requestedSessionId, {
+    turn: 1,
+    seq: 2,
+    endSeq: 3,
+    messageId: 'current',
+  });
+  assert.equal(store.managerEvent(prior.eventId)?.state, 'unknown');
+  const inbox = store.taskInbox(bot.id);
+  for (const task of [
+    inbox.items[0]!,
+    store.listTasks({ botId: bot.id }).items[0]!,
+    store.taskDetail(id).task,
+  ]) {
+    assert.equal(task.activity, null);
+    assert.equal(stageText(task), '已完成');
+    assert.ok(task.deliveredAt);
+  }
+  assert.equal(botWorkSummaries(store.db)[0]?.attention, 0);
+});
+
+test('a current owner question outranks automatic work on the same task', (t) => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const bot = store.createBot('bot', { name: 'Priorities', instructions: 'Synthetic only' });
+  const manager = store.beginManager('manager', bot.id, '/synthetic/manager');
+  store.confirmManager(manager.id, manager.requestedSessionId);
+  const task = store.createTask('work', {
+    botId: bot.id,
+    goal: 'New work',
+    scope: 'Scope',
+    acceptance: 'Criteria',
+  });
+  assert.equal(store.taskDetail(task.id).task.activity, 'working');
+  const binding = store.beginBinding('bind', task.id, task.rowVersion, '/synthetic/work');
+  store.confirmBinding(binding.id, binding.requestedSessionId);
+  const run = store.reserveRun('dispatch', task.id, store.getTask(task.id).rowVersion);
+  store.saveRunMessage(run.id, 'worker', '{}');
+  store.claimDispatch(run.id);
+  store.inputEntered(run.id, 'worker', 1);
+  store.workerReport(run.id, 'question', { kind: 'waiting', summary: 'Which scope?' });
+  store.settleRun(run.id);
+  store.db
+    .prepare(`INSERT INTO attentions(id,taskId,kind,question,taskRevision,createdAt)
+    VALUES (?,?,'recovery','Historical recovery',?,?)`)
+    .run('previous', task.id, task.taskRevision - 1, Date.now());
+  const inbox = store.taskInbox(bot.id);
+  const list = store.listTasks({ botId: bot.id });
+  for (const row of [inbox.items[0]!, list.items[0]!, store.taskDetail(task.id).task]) {
+    assert.equal(row.activity, 'attention');
+    assert.equal(row.blockingAttention, 'input');
+    assert.equal(row.activityQuestion, 'Which scope?');
+    assert.equal(stageText(row), '等你补充');
+    assert.equal(workGroup(row), 'needs-you');
+  }
+  assert.equal(boardGroups(inbox.items)['needs-you'][0]?.id, task.id);
+  assert.equal(inboxGroups(inbox.items, {}, Date.now()).attentionCount, 1);
+  const { working, attention } = botWorkSummaries(store.db)[0]!;
+  assert.deepEqual({ working, attention }, { working: 0, attention: 1 });
+});
 
 test('a settled business blocker has no owner action in the local or mirrored work view', (t) => {
   const store = new Store(':memory:');

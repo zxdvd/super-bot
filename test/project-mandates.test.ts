@@ -135,6 +135,7 @@ test('S05/S06/S07/S12 exact observation, errors, deadline, restarts, stale plans
   let w = ledger().dueWaits()[0]!;
   assert.ok(w);
   assert.equal(f.store.heldRuns().length, 0);
+  assert.deepEqual(ledger().overview(f.bot.id, true)[0]?.wait, { condition, checkAt: w.checkAt });
   for (const state of ['pending', 'transient', 'unavailable', 'unavailable'] as const) {
     ledger().observe(w, { state, detail: state }, w.checkAt + 2500);
     assert.equal(ledger().pending(f.bot.id), undefined);
@@ -153,6 +154,8 @@ test('S05/S06/S07/S12 exact observation, errors, deadline, restarts, stale plans
   f.control(3, 'pause');
   f.reopen();
   assert.equal(ledger().dueWaits(Infinity).length, 0);
+  assert.deepEqual(ledger().overview(f.bot.id, true), []);
+  assert.equal(ledger().overview(f.bot.id, false)[0]?.state, 'paused');
   f.control(4, 'resume');
   f.decide({
     action: 'keep',
@@ -163,12 +166,17 @@ test('S05/S06/S07/S12 exact observation, errors, deadline, restarts, stale plans
   });
   ledger().observe(w, { state: 'satisfied', detail: 'late', commit: 'a'.repeat(40) });
   assert.equal(f.detail().items[0]!.state, 'open');
+  assert.deepEqual(ledger().overview(f.bot.id, true)[0]?.wait, {
+    condition,
+    checkAt: f.detail().items[0]!.nextCheckAt,
+  });
   w = ledger().dueWaits()[0]!;
   ledger().observe(w, { state: 'satisfied', detail: 'missing SHA' }, w.checkAt);
   assert.equal(f.detail().items[0]!.state, 'open');
   w = ledger().dueWaits(f.detail().items[0]!.nextCheckAt!)[0]!;
   const sha = 'a'.repeat(40);
   ledger().observe(w, { state: 'satisfied', detail: 'original pipeline', commit: sha }, w.checkAt);
+  assert.equal(ledger().overview(f.bot.id, true)[0]?.wait, null);
   ledger().observe(w, { state: 'satisfied', detail: 'duplicate', commit: sha }, w.checkAt);
   const fact = ledger().pending(f.bot.id)!;
   ledger().retry(fact.id, '模型路由暂不可用', Date.now() + 30000);
@@ -218,6 +226,7 @@ test('S09/S11 displayed owner question binds to its current version, independent
     evidence: [],
   });
   f.decide(create(['A']));
+  assert.equal(f.store.mandates.overview(f.bot.id, true)[0]?.needsOwner, true);
   const event = 'manager-event:mandate-message:' + f.id + ':' + q;
   assert.throws(() => f.control(2, 'answer', { itemId: q }, '保留兼容'));
   delivered(f.store, event);
@@ -225,6 +234,7 @@ test('S09/S11 displayed owner question binds to its current version, independent
   const version = f.detail().rowVersion;
   f.control(4, 'answer', { itemId: q }, '保留兼容');
   assert.equal(f.detail().items.find((i) => i.id === q)?.state, 'answered');
+  assert.equal(f.store.mandates.overview(f.bot.id, true)[0]?.needsOwner, false);
   assert.throws(() =>
     f.store.mandates.control(f.bot.id, f.id, version, source(5, '放弃兼容'), {
       operation: 'answer',

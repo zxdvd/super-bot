@@ -2332,18 +2332,9 @@ export class Store {
       if ((row.activity === 'working' || row.activity === 'attention') && !visible.has(id))
         visible.set(id, this.withDelivery(this.getTask(id)));
     }
-    const question =
-      this.db.prepare(`SELECT question FROM attentions WHERE taskId=? AND taskRevision=?
-      AND kind='input' AND state='open' ORDER BY createdAt,id LIMIT 1`);
-    const items = [...visible.values()].map((rawTask) => {
-      const task = applyTaskActivity(rawTask, activity.get(rawTask.id), true);
-      return {
-        ...task,
-        ...(task.blockingAttention === 'input'
-          ? { activityQuestion: question.get(task.id, task.taskRevision)?.question as string }
-          : {}),
-      };
-    });
+    const items = [...visible.values()].map((task) =>
+      applyTaskActivity(task, activity.get(task.id)),
+    );
     return {
       ...open,
       items,

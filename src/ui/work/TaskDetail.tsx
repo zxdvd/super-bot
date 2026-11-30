@@ -7,6 +7,7 @@ import {
 import { ownerLabel, type MirrorDetail, type MirrorEvent } from '../../mirror.ts';
 import { useEffect, useRef } from 'react';
 import { workUrl, type WorkLink } from '../../work-links.ts';
+import { stageConditionText } from '../../work-stage.ts';
 import { ConfirmAction, Section, Tag } from '../kit.tsx';
 import {
   canReviewResult,
@@ -23,6 +24,7 @@ import {
 import { ReplyForm, TaskForm } from './forms.tsx';
 import { ChildWaitHistory, CurrentChildWaits } from './ChildWaits.tsx';
 import { ModelHistory, ModelPreview } from './ModelDetails.tsx';
+import { mandateStateLabel } from './ProjectMandates.tsx';
 import { RecoveryPanel } from './RecoveryPanel.tsx';
 import {
   ResultCard,
@@ -124,6 +126,7 @@ function Attentions({ w, detail }: { w: WorkspaceState; detail: Detail }) {
       {detail.attentions
         .filter(
           (a) =>
+            a.taskRevision === detail.task.taskRevision &&
             a.id !== detail.recovery?.attentionId &&
             a.id !== settledItem &&
             (a.state === 'open' || a.state === 'responding'),
@@ -198,15 +201,13 @@ export function TaskDetailHeader({
   onReturn?: () => void;
   recoveryPanel?: boolean;
 }) {
-  const { task, binding, wait, autoDispatchPending } = detail;
+  const { task, binding, wait, autoDispatchPending, mandate } = detail;
   const queued = wait || autoDispatchPending;
   const blocker = wait?.holderGoal || wait?.holderTaskId;
   return (
     <header className="drawer-head">
       <div className="drawer-title">
-        <Tag tone={queued ? 'attention' : stageTone(task)}>
-          {queued ? '排队中' : stageText(task)}
-        </Tag>
+        <Tag tone={stageTone(task)}>{stageText(task)}</Tag>
         {task.controlMode === 'paused' && task.status !== 'paused' && <Tag>自动管理已暂停</Tag>}
         {task.controlMode === 'manual' && task.status !== 'manual' && <Tag>人工接管</Tag>}
         <span className="spacer" />
@@ -263,25 +264,23 @@ export function TaskDetailHeader({
           )}
         </div>
       )}
-      {detail.mandate && (
-        <div className="notice">
-          <strong>项目委托 · {detail.mandate.goal}</strong>
-          <div>
-            {
-              { active: '进行中', paused: '已暂停', closed: '已关闭', completed: '已完成' }[
-                detail.mandate.state
-              ]
-            }{' '}
-            · {detail.mandate.progress}
-          </div>
-          {detail.mandate.next && <div>下一步 · {detail.mandate.next}</div>}
-          {detail.mandate.condition && (
-            <div>
-              等待 {detail.mandate.condition.project} #{detail.mandate.condition.number}
-            </div>
+      {mandate && (
+        <Section title="所属项目委托" aside={<Tag>{mandateStateLabel[mandate.state]}</Tag>}>
+          <p className="full-text">{mandate.goal}</p>
+          {mandate.progress && <p className="muted">{mandate.progress}</p>}
+          {mandate.state === 'active' && (
+            <>
+              {mandate.next && <p>下一步 · {mandate.next}</p>}
+              {mandate.condition && (
+                <p className="muted">等待条件 · {stageConditionText(mandate.condition)}</p>
+              )}
+              {mandate.checkAt && <p className="muted">下次检查 · {time(mandate.checkAt)}</p>}
+            </>
           )}
-          {detail.mandate.checkAt && <div>下次检查 · {time(detail.mandate.checkAt)}</div>}
-        </div>
+          <button className="small" type="button" onClick={() => w.selectMandate(mandate.id)}>
+            查看项目委托
+          </button>
+        </Section>
       )}
       {detail.closeRequest && (
         <p className="notice" role="status">
