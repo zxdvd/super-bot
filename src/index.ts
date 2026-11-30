@@ -401,14 +401,29 @@ export async function apply(
             );
           return { ok: true, value: known ? { taskId: task.id, botId: task.botId } : null };
         }
-        const historical = payload.historical === true;
-        const taskId = store.workerTaskForSession(sessionId, historical);
+        const current =
+          payload.historical === true ? undefined : store.workerTaskForSession(sessionId);
+        const historical =
+          !current && (payload.historical === true || payload.includeHistorical === true)
+            ? store.workerTaskForSession(sessionId, true)
+            : undefined;
+        const taskId = current ?? historical;
         if (!taskId) return { ok: true, value: null };
         const task = store.getTask(taskId);
-        store.getBot(task.botId);
+        const bot = store.getBot(task.botId);
+        const managerId = bot.managerSessionId;
         return {
           ok: true,
-          value: historical || task.sessionId === sessionId ? { taskId, botId: task.botId } : null,
+          value:
+            historical || task.sessionId === sessionId
+              ? {
+                  taskId,
+                  botId: bot.id,
+                  botName: bot.name,
+                  managerSessionId:
+                    managerId && store.botForSession(managerId)?.id === bot.id ? managerId : null,
+                }
+              : null,
         };
       }
       if (endpoint === 'bot.capacity.get' || endpoint === 'bot.capacity.set') {

@@ -171,7 +171,13 @@ export async function smokeGitLabRelease({
   const glab = join(fixtureGlab, 'glab');
   await writeFile(
     glab,
-    `#!/bin/sh\n[ "$*" = 'config get token --host ${address}' ] || exit 2\nprintf '%s\\n' '${token}'\n`,
+    `#!/bin/sh
+case "$*" in
+  'config get token --host ${address}') printf '%s\\n' '${token}' ;;
+  'config get token') exit 0 ;;
+  *) exit 2 ;;
+esac
+`,
   );
   await chmod(glab, 0o700);
   const options = { path: fixtureGlab + delimiter + process.env.PATH, testCa: cert };

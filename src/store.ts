@@ -5655,40 +5655,35 @@ export class Store {
     taskId: string,
     rowVersion: number,
     managerId: string,
-    readback?: { endSeq: number; endKind: string; effectUncertainty?: string },
+    readback: { endSeq: number; endKind: string; effectUncertainty?: string },
   ): void {
     const { task, run } = this.continuationTarget(taskId, rowVersion, managerId);
     const proof = this.runTurn(run.id);
-    const claimedEnd =
-      readback &&
-      proof?.endSeq === null &&
-      proof.inputSeq !== null &&
-      Number.isSafeInteger(readback.endSeq) &&
-      readback.endSeq > proof.inputSeq;
-    const end = claimedEnd ? readback : proof?.quiet === 1 ? proof : undefined;
+    const { endSeq, endKind } = readback;
     if (
       run.state !== 'interrupted' ||
       this.getRunInput(run.id).state !== 'entered' ||
-      !end ||
-      end.endSeq === null ||
-      !['completed', 'error', 'aborted'].includes(end.endKind ?? '')
+      !proof ||
+      proof.inputSeq === null ||
+      !Number.isSafeInteger(endSeq) ||
+      endSeq <= proof.inputSeq ||
+      !['completed', 'error', 'aborted'].includes(endKind) ||
+      (proof.endSeq !== null && (proof.endSeq !== endSeq || proof.endKind !== endKind))
     ) {
       throw new AppError('recovery-unproven', '没有可归属的原轮结束证据，保留占用。');
     }
     this.command(`verified-end:${run.id}`, 'run.end-verified', { taskId, runId: run.id }, () => {
       this.db.prepare('DELETE FROM resources WHERE runId=?').run(run.id);
-      this.set(
-        `run-verified-end:${run.id}`,
-        claimedEnd ? JSON.stringify(readback) : String(end.endSeq),
-      );
+      this.set(`run-verified-end:${run.id}`, JSON.stringify(readback));
       this.db
         .prepare('UPDATE tasks SET rowVersion=rowVersion+1,updatedAt=? WHERE id=?')
         .run(Date.now(), task.id);
       this.event('run.end-verified', task.id, {
         runId: run.id,
         managerId,
-        endSeq: end.endSeq,
-        ...(claimedEnd ? { evidence: 'native-readback', endKind: end.endKind } : {}),
+        endSeq,
+        endKind,
+        evidence: 'native-readback',
       });
       return {};
     });

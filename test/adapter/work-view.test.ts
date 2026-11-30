@@ -34,7 +34,12 @@ import { WorkMarkdown } from '../../src/ui/work/WorkMarkdown.tsx';
 import { BotPanel } from '../../src/ui/work/BotPanel.tsx';
 import type { WorkspaceState } from '../../src/ui/work/useWorkspace.ts';
 import { apply as applyClient, inject } from '../../src/client.tsx';
-import { SessionOriginHint, SessionWork, WorkButton } from '../../src/ui/SessionWork.tsx';
+import {
+  ReturnToBotButton,
+  SessionOriginHint,
+  SessionWork,
+  WorkButton,
+} from '../../src/ui/SessionWork.tsx';
 import { parseMirrorQuery } from '../../src/mirror-host.ts';
 import { readLocalMirror } from '../../src/mirror-queries.ts';
 import type { SessionOrigin } from '../../src/mirror.ts';
@@ -50,8 +55,10 @@ import {
   toggleSessionWork,
   watchSessionBot,
   watchSessionOrigin,
+  watchWorkerOwner,
   workLinkForUrl,
   type SessionBotState,
+  type WorkerOwner,
 } from '../../src/ui/work-navigation.ts';
 
 function fixture() {
@@ -121,14 +128,14 @@ function apiWith(call: WorkspaceApi['call'], opened: string[] = []): WorkspaceAp
   };
 }
 
-test('late Job progress shows the actual wait and only offers manual confirmation when automation is blocked', () => {
+test('recovery separates active Jobs and pending results from historical interruptions', () => {
   const f = fixture();
   try {
     const w = { locked: false } as WorkspaceState;
-    const recovery = {
+    const recovery: NonNullable<Detail['recovery']> = {
       attentionId: 'run:fixture',
       canContinue: true,
-      worker: null,
+      worker: { sessionId: 'worker', status: 'idle', inputs: [] },
       jobs: [],
       subtree: { state: 'clear' as const, children: [] },
     };
@@ -138,29 +145,53 @@ test('late Job progress shows the actual wait and only offers manual confirmatio
       deadline: 10,
       state: 'waiting' as const,
     };
-    const detail = { task: f.ta, attentions: [], lateJobRecovery: waiting } as unknown as Detail;
-    const diagnostics = (state: Detail['lateJobRecovery']) =>
-      RecoveryPanel({ w, recovery, detail: { ...detail, lateJobRecovery: state } }).props.children;
-    const [title, , , , manual] = diagnostics(waiting);
-    assert.equal(title.props.children, '等待后台结束');
-    assert.equal(manual, false);
+    const detail = {
+      task: f.ta,
+      attentions: [{ id: 'run:fixture', question: '后台工作尚未停止' }],
+    } as Detail;
+    const panel = (state: Detail['lateJobRecovery'], snapshot = recovery) =>
+      RecoveryPanel({ w, recovery: snapshot, detail: { ...detail, lateJobRecovery: state } }).props
+        .children;
+    const title = ([view]: ReturnType<typeof panel>) =>
+      view.type(view.props).props.children[0].props.children;
+    assert.equal(title(panel(waiting)), '等待核对 Job 结束回执');
+    assert.equal(panel(waiting)[3], false);
+    assert.equal(title(panel({ ...waiting, terminalObserved: true })), '等待原生会话读取结果');
+    const ready = panel({ ...waiting, state: 'ready', proof: { jobs: [], lastSeq: 13 } });
+    assert.equal(title(ready), '准备接续原任务');
+    assert.equal(ready[3], false);
     assert.equal(
-      diagnostics({ ...waiting, terminalObserved: true })[0].props.children,
-      '等待消费后台结果',
-    );
-    assert.equal(
-      diagnostics({ ...waiting, state: 'ready', proof: { jobs: [], lastSeq: 13 } })[0].props
-        .children,
-      '准备接续原任务',
-    );
-    assert.equal(
-      diagnostics({ ...waiting, state: 'ready', proof: { jobs: [], lastSeq: 13 } })[4],
-      false,
-    );
-    assert.equal(
-      diagnostics({ ...waiting, state: 'blocked', reason: '缺少原生消费回执' })[4].type.name,
+      panel({ ...waiting, state: 'blocked', reason: '缺少原生消费回执' })[3].type.name,
       'ManualRecoveryActions',
     );
+    const terminalJobs = ['history-a', 'history-b', 'history-c'].map((id) => ({
+      id,
+      sessionId: 'worker',
+      status: 'completed',
+    }));
+    const pendingSnapshot = {
+      ...recovery,
+      worker: {
+        sessionId: 'worker',
+        status: 'idle',
+        inputs: [{ queue: 'next-step', kind: 'job-result', count: 1 }],
+      },
+      jobs: terminalJobs,
+    } satisfies NonNullable<Detail['recovery']>;
+    const pending = panel(undefined, pendingSnapshot);
+    assert.equal(title(pending), '结果待原 Worker 读取');
+    assert.deepEqual(pending[0].props.jobs, []);
+    assert.equal(pending[1].type, 'details');
+    assert.equal(pending[1].props.open, undefined);
+    const diagnostics = pending[1].props.children[1].props.children;
+    assert.deepEqual(diagnostics[3].props.children.props.jobs, terminalJobs);
+    assert.equal(diagnostics[6].props.children[1].props.children.props.text, '后台工作尚未停止');
+
+    const running = { id: 'running-job', sessionId: 'worker', status: 'running' };
+    const blocked = panel(undefined, { ...pendingSnapshot, jobs: [...terminalJobs, running] });
+    assert.equal(title(blocked), '等待后台 Job 结束');
+    assert.deepEqual(blocked[0].props.jobs, [running]);
+    assert.equal(blocked[0].props.pendingResults.length, 1);
   } finally {
     f.store.close();
   }
@@ -481,6 +512,45 @@ test('origin hint lookup is one read per visit and ignores responses for departi
   assert.equal(current.listeners.size, 0);
 });
 
+test('Worker header ignores stale ownership and keeps its confirmed owner only for the current visit', async () => {
+  const current = source('worker-a');
+  const requests: ReturnType<typeof deferred<WorkerOwner | null>>[] = [];
+  const visits: AbortSignal[] = [];
+  const owner = { taskId: 'task-a', botId: 'a', botName: 'Bot A', managerSessionId: 'chat-a' };
+  const stop = watchWorkerOwner(
+    apiWith(async <T>(action: string, payload?: Record<string, unknown>) => {
+      assert.equal(action, 'session.worker-owner');
+      assert.deepEqual(payload, { sessionId: 'worker-a', includeHistorical: true });
+      const read = deferred<WorkerOwner | null>();
+      requests.push(read);
+      return read.promise as Promise<T>;
+    }),
+    'worker-a',
+    current,
+    (value, visit) => {
+      if (value && visit) {
+        assert.deepEqual(value, owner);
+        visits.push(visit);
+      }
+    },
+  );
+  try {
+    current.select('worker-b');
+    current.select('worker-a');
+    requests[0]!.resolve({ ...owner, botId: 'b' });
+    await flush();
+    assert.equal(visits.length, 0);
+    requests[1]!.resolve(owner);
+    await flush();
+    assert.equal(visits.length, 1);
+    current.select('ordinary');
+    assert.equal(visits[0]!.aborted, true);
+  } finally {
+    stop();
+  }
+  assert.equal(current.listeners.size, 0);
+});
+
 test('session lookup uses native identity, rejects mismatched responses and isolates the task page', async () => {
   const f = fixture();
   try {
@@ -754,11 +824,13 @@ test('real client registration is additive, session-scoped, and ignores forged t
   effects[1]!();
   assert.ok(inject.includes('sidebarRight'));
   assert.ok(inject.includes('sidebarRightTabs'));
-  const header = entries.find(
-    (entry) => entry.options.name === 'conversation.session.header.actions',
-  )!;
-  const hero = entries.find((entry) => entry.options.name === 'conversation.hero.options')!;
-  for (const entry of [header, hero]) {
+  const workButtons = entries.filter((entry) => entry.options.id === WORK_TAB);
+  const conversationSlots = ['conversation.session.header.actions', 'conversation.hero.options'];
+  assert.deepEqual(
+    workButtons.map((entry) => entry.options.name),
+    conversationSlots,
+  );
+  for (const entry of workButtons) {
     const element = entry.render({ sessionId: 'native-a' });
     assert.equal(element.type, WorkButton);
     assert.equal(element.props.sessionId, 'native-a');
@@ -766,13 +838,20 @@ test('real client registration is additive, session-scoped, and ignores forged t
   const origin = entries.filter((entry) => entry.options.id === 'super-bot-session-origin');
   assert.deepEqual(
     origin.map((entry) => entry.options.name),
-    ['conversation.session.header.actions', 'conversation.hero.options'],
+    conversationSlots,
   );
   for (const entry of origin) {
     const element = entry.render({ sessionId: 'native-a' });
     assert.equal(element.type, SessionOriginHint);
     assert.equal(element.props.sessionId, 'native-a');
   }
+  const workerReturn = entries.filter((entry) => entry.options.id === 'super-bot-return-to-bot');
+  assert.deepEqual(
+    workerReturn.map((entry) => entry.options.name),
+    conversationSlots,
+  );
+  for (const entry of workerReturn)
+    assert.equal(entry.render({ sessionId: 'native-worker' }).type, ReturnToBotButton);
   assert.ok(entries.every((entry) => !entry.options.name.includes('composer')));
   const body = entries.find((entry) => entry.options.name === 'sidebar.right.pane.tab')!;
   assert.equal(body.options.key, definitions[0].id);

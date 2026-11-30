@@ -129,6 +129,28 @@ try {
   });
   await probe('select-test-model', chat);
   const detail = (id) => call('task.detail', { id, sessionId: chat });
+  const assertOriginalDelivery = async (work) => {
+    const receipts = events(work, 'manager.delivered').filter(
+      ({ resultId }) => resultId === work.result.id,
+    );
+    assert.equal(receipts.length, 1);
+    const { sessionId, turn, endSeq, messageId } = receipts[0];
+    assert.equal(sessionId, chat);
+    const { deliveries } = await call('chat.delivery', { sessionId, turn, endSeq, messageId });
+    assert.equal(deliveries.length, 1);
+    assert.equal(deliveries[0].taskId, work.task.id);
+    assert.equal(deliveries[0].resultId, work.result.id);
+    const native = await probe('late-job-events', chat);
+    assert.equal(
+      native.events.filter(
+        (event) =>
+          event.type === 'assistant/message' &&
+          event.data.turn === turn &&
+          event.data.message.id === messageId,
+      ).length,
+      1,
+    );
+  };
   const start = async (label) => {
     const goal = 'LATE_JOB_RESEARCH_' + label;
     await probe('native-prompt', chat, { text: goal });
@@ -242,12 +264,7 @@ try {
   assert.match(message(inputs[1]), /已记录现状调研的基线/);
   assert.ok(message(inputs[1]).includes(supplement));
   assert.equal(final.recoveryInstruction.runId, final.run.id);
-  assert.equal(
-    (await probe('inspect-session', chat)).assistantTexts.filter((text) =>
-      text.includes(final.result.id),
-    ).length,
-    1,
-  );
+  await assertOriginalDelivery(final);
 
   const duplicate = await start('DUPLICATE');
   await releaseJob(duplicate);
@@ -333,12 +350,7 @@ try {
     2,
     'repeated resume does not replay the task',
   );
-  assert.equal(
-    (await probe('inspect-session', chat)).assistantTexts.filter((text) =>
-      text.includes(resumed.result.id),
-    ).length,
-    1,
-  );
+  await assertOriginalDelivery(await detail(paused.task.id));
   await writeFile(
     join(base, 'proof.json'),
     JSON.stringify(

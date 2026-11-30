@@ -491,7 +491,7 @@ export interface RecoveryDetail {
   attentionId: string | null;
   canContinue: boolean;
   worker: { sessionId: string; status: string | null; inputs: RecoveryInput[] | null } | null;
-  jobs: { id: string; sessionId: string; status: string }[] | null;
+  jobs: { id: string; sessionId: string; status: string; label?: string }[] | null;
   subtree: {
     state: 'active' | 'clear' | 'unknown';
     children: { sessionId: string; status: string }[];

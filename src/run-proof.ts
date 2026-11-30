@@ -35,22 +35,28 @@ function refuse(note: string): never {
   throw new AppError('run-proof', note);
 }
 
-export function verifyUnobservedRunEnd(
+export function verifyInterruptedRunEnd(
   run: Run,
   input: RunInput,
   proof: RunTurn,
   events: readonly RunEvent[],
 ): { endSeq: number; endKind: string } {
-  if (proof.inputSeq === null || proof.endSeq !== null) refuse('缺少可读回的原轮坐标，保留占用。');
-  const end = events
-    .slice(proof.inputSeq + 1)
-    .find((event) => event.type === 'turn/end' || event.type === 'turn/start');
+  if (proof.inputSeq === null) refuse('缺少可读回的原轮坐标，保留占用。');
+  const end =
+    proof.endSeq !== null
+      ? events[proof.endSeq]
+      : events
+          .slice(proof.inputSeq + 1)
+          .find((event) => event.type === 'turn/end' || event.type === 'turn/start');
   const endKind = end?.data.reason?.kind;
   // A synthetic interrupted or forked closer does not attest that the original turn ended.
   if (end?.type !== 'turn/end' || !['completed', 'error', 'aborted'].includes(endKind))
     refuse('缺少持久保存的原轮结束事件，保留占用。');
   const observed = { endSeq: end.seq, endKind };
-  verifyRunBoundary(run, input, { ...proof, ...observed }, events);
+  verifyRunBoundary(run, input, proof.endSeq === null ? { ...proof, ...observed } : proof, events);
+  if (proof.quiet === 1) return observed;
+  // A restarted Job registry may be empty. Match durable producer receipts even
+  // when they arrive during a later native turn on this same session.
   const jobs = new Map<string, RunEvent>();
   const approvals = new Set<string>();
   for (const event of events.slice(proof.startSeq! + 1)) {

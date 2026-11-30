@@ -15,7 +15,8 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { request } from 'node:http';
-import { join, resolve } from 'node:path';
+import { createRequire } from 'node:module';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { build } from 'esbuild';
@@ -106,7 +107,7 @@ if (prebuilt) {
   );
 }
 
-async function configure(role, { bundleDir = bundle, ...options } = {}) {
+async function configure(role, { bundleDir = bundle, jobCompletionDelivery, ...options } = {}) {
   const { profile, data } = roles[role];
   await mkdir(join(profile, 'node_modules/@zxdvd'), { recursive: true });
   await mkdir(data, { recursive: true, mode: 0o700 });
@@ -125,6 +126,24 @@ async function configure(role, { bundleDir = bundle, ...options } = {}) {
     }),
   );
   await patch(role, options);
+  if (jobCompletionDelivery) {
+    assert.equal(role, 'web');
+    const packageRoot = dirname(
+      createRequire(cli).resolve('@deepseek-ai/dsh-web-app/package.json'),
+    );
+    const preset = await readFile(join(packageRoot, 'presets/standard.patch.yml'), 'utf8');
+    const job = "          - id: tool-jobs\n            name: '@deepseek-ai/dsh-tool-jobs'";
+    assert.ok(preset.includes(job) && preset.includes('\n- insert:\n    - id: preset-standard'));
+    const override = preset
+      .split('\n- insert:\n')[1]
+      .replace(
+        job,
+        `${job}\n            config:\n              completionDelivery: ${jobCompletionDelivery}`,
+      )
+      .replace(/^    /gm, '');
+    roles[role].jobPatch = join(profile, 'test-job-delivery.patch.yml');
+    await writeFile(roles[role].jobPatch, override);
+  }
 }
 async function patch(
   role,
@@ -176,7 +195,7 @@ async function launch(
   generation,
   { path = process.env.PATH, testCa, reviewFixture = false } = {},
 ) {
-  const { home, profile } = roles[role];
+  const { home, profile, jobPatch } = roles[role];
   const env = {
     PATH: path,
     ...(testCa && { NODE_EXTRA_CA_CERTS: testCa }),
@@ -196,7 +215,15 @@ async function launch(
     desktop ? electron : process.execPath,
     desktop
       ? ['--expose-internals', desktopHost, desktopRuntime, profile, join(base, 'desktop-primary')]
-      : [cli, '--profile', role, '--no-open', '--port', '0'],
+      : [
+          cli,
+          '--profile',
+          role,
+          ...(jobPatch ? ['--patch', jobPatch] : []),
+          '--no-open',
+          '--port',
+          '0',
+        ],
     {
       cwd: desktop ? profile : root,
       env: desktop ? { ...env, ELECTRON_RUN_AS_NODE: '1', DSH_CLIENT_VERSION: '0.2.2-rc.5' } : env,
@@ -624,6 +651,9 @@ try {
   } else if (process.env.SUPER_BOT_TEST_VERIFIED_RECOVERY === '1') {
     const { smokeVerifiedRecovery } = await import('./smoke-verified-recovery.mjs');
     await smokeVerifiedRecovery({ base, configure, launch, call, makeBot, probe, wait });
+  } else if (process.env.SUPER_BOT_TEST_RECORDED_END) {
+    const { smokeRecordedEnd } = await import('./smoke-recorded-end.mjs');
+    await smokeRecordedEnd({ base, configure, launch, stop, call, makeBot, probe, wait, ledger });
   } else if (process.env.SUPER_BOT_TEST_RESULT_ATTACHMENTS === '1') {
     assert.ok(prebuilt, 'Pass SUPER_BOT_TEST_BUILD_DIR from the isolated build');
     const { smokeResultAttachments } = await import('./smoke-result-attachments.mjs');
@@ -648,7 +678,7 @@ try {
     await smokeWorkActivity({ configure, launch, call, makeBot, probe, wait });
   } else if (process.env.SUPER_BOT_TEST_BOT_LOCATION === '1') {
     const { smokeBotLocation } = await import('./smoke-bot-location.mjs');
-    await smokeBotLocation({ configure, launch, call, makeBot });
+    await smokeBotLocation({ configure, launch, call, makeBot, probe, wait });
   } else if (process.env.SUPER_BOT_TEST_NATIVE_DELIVERY === '1') {
     const { SUPER_BOT_TEST_PLAYWRIGHT: playwright, SUPER_BOT_TEST_BROWSER: executablePath } =
       process.env;

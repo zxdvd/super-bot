@@ -140,6 +140,47 @@ export interface SessionSource {
 }
 export type SessionBotState = { bot: Bot | null; error?: string };
 
+export type WorkerOwner = {
+  taskId: string;
+  botId: string;
+  botName: string;
+  managerSessionId: string | null;
+};
+
+export function watchWorkerOwner(
+  api: Pick<WorkspaceApi, 'call'>,
+  sessionId: string,
+  source: SessionSource,
+  receive: (owner: WorkerOwner | null, visit?: AbortSignal) => void,
+): () => void {
+  let controller: AbortController | undefined;
+  const changed = () => {
+    controller?.abort();
+    receive(null);
+    if (source.getSnapshot() !== sessionId) return;
+    controller = new AbortController();
+    const { signal } = controller;
+    void api
+      .call<WorkerOwner | null>(
+        'session.worker-owner',
+        { sessionId, includeHistorical: true },
+        signal,
+      )
+      .then((owner) => {
+        if (!signal.aborted && source.getSnapshot() === sessionId) receive(owner, signal);
+      })
+      .catch(() => {
+        /* Only confirmed Worker sessions offer the return action. */
+      });
+  };
+  const unsubscribe = source.subscribe(changed);
+  changed();
+  return () => {
+    controller?.abort();
+    unsubscribe();
+  };
+}
+
 export function watchSessionOrigin(
   api: WorkspaceApi,
   sessionId: string,

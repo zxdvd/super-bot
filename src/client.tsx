@@ -10,7 +10,12 @@ import type { WorkspaceApi } from './ui/Workspace.tsx';
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client';
 import type {} from '@deepseek-ai/dsh-client-ui-session/client';
 import type { UseSidebarRightTabInfo } from '@deepseek-ai/dsh-client-ui-sidebar-right/client';
-import { WorkButton, SessionOriginHint, SessionWork } from './ui/SessionWork.tsx';
+import {
+  ReturnToBotButton,
+  WorkButton,
+  SessionOriginHint,
+  SessionWork,
+} from './ui/SessionWork.tsx';
 import {
   WORK_TAB,
   chatDeliveryLink,
@@ -69,6 +74,12 @@ export function apply(context: Context): void {
       if (tab.kind === WORK_TAB) ctx.sidebarRight.hide(tab.id);
     }
   };
+  const openManager = (botId: string, id: string) => {
+    chatOnly = id;
+    api.openSession(id);
+    api.botNavigation.rememberManager(botId);
+    hideWork(id);
+  };
   const api: WorkspaceApi = {
     async call<T>(
       action: string,
@@ -101,12 +112,7 @@ export function apply(context: Context): void {
     currentSession: () => ctx.sidebarRight.mounted.getSnapshot(),
     watchCurrentSession: (listener) => ctx.sidebarRight.mounted.subscribe(listener),
     openBot: (botId, navigation = ctx.layout.beginNavigation()) =>
-      openBotConversation(api, botId, navigation, (id) => {
-        chatOnly = id;
-        api.openSession(id);
-        api.botNavigation.rememberManager(botId);
-        hideWork(id);
-      }),
+      openBotConversation(api, botId, navigation, (id) => openManager(botId, id)),
     openHome: () => ctx.layout.selectPanel(panel),
     botNavigation: createBotNavigation(
       {
@@ -262,6 +268,21 @@ export function apply(context: Context): void {
     'conversation.session.header.actions',
     'conversation.hero.options',
   ] as const) {
+    // DSH shows hero options in place of header actions before the first turn.
+    ctx.slots.inject(name, () =>
+      ctx.slots.register(
+        { name, id: 'super-bot-return-to-bot', order: 18 },
+        ({ sessionId }: { sessionId: SessionId }) => (
+          <ReturnToBotButton
+            key={sessionId}
+            api={api}
+            sessionId={sessionId}
+            sidebar={ctx.sidebarRight}
+            openManager={openManager}
+          />
+        ),
+      ),
+    );
     ctx.slots.inject(name, () =>
       ctx.slots.register({ name, id: WORK_TAB, order: 20 }, (props: { sessionId: SessionId }) => (
         <WorkButton

@@ -174,6 +174,7 @@ type RequestMessage = GenerateOptions['messages'][number];
 const messageText = (message: RequestMessage) =>
   message.content.flatMap((block) => (block.type === 'text' ? [block.text] : [])).join('');
 const lateJobGoal = 'LATE_JOB_RESEARCH_';
+const recordedEndGoal = `${lateJobGoal}RECORDED_END_`;
 const lateJobProgress = '已记录现状调研的基线。';
 const lateJobReport = '已读取原 Job 结果并写出选型报告，旧轮外部效果仍待核实。';
 async function* probeText(text: string): AsyncIterable<StreamChunk> {
@@ -318,7 +319,9 @@ class ProbeAdapter extends LlmAdapter {
           .map((b) => b.text)
           .join('') ?? '';
       const lateAppend =
-        trigger?.source?.kind === 'user' ? text.match(/^LATE_JOB_APPEND ([a-f0-9-]{36}) /) : null;
+        trigger?.source?.kind === 'user'
+          ? text.match(/^(?:LATE_JOB_APPEND|RECORDED_END_DIRECTION) ([a-f0-9-]{36}) /)
+          : null;
       const later = trigger ? options.messages.slice(options.messages.indexOf(trigger) + 1) : [];
       if (trigger?.source?.kind === 'user' && text.startsWith('REVIEW_WATCH_')) {
         const [goal, reviewUrl, path] = text.split('\n');
@@ -493,6 +496,9 @@ class ProbeAdapter extends LlmAdapter {
       if (
         !this.heldManagerInputs.has(holdKey) &&
         (pauseForFixture ||
+          (lateAppend &&
+            prior?.action === 'continue' &&
+            text.endsWith('RECORDED_END_CHECKPOINT')) ||
           value?.task?.goal === 'MANAGER_HOLD_PROBE' ||
           value?.task?.goal === 'MANAGER_STALE_PROBE' ||
           (value?.task?.goal === 'MANAGER_STALE_REVIEW_PROBE' && value.result))
@@ -1022,7 +1028,7 @@ class ProbeAdapter extends LlmAdapter {
             expectedRowVersion: value.task.rowVersion,
             userInstruction: text,
             continuationMode: 'authorized-work',
-            lateJobFollowUp: 'append',
+            ...(value.task.goal.startsWith(recordedEndGoal) ? {} : { lateJobFollowUp: 'append' }),
           };
         else if (trigger?.source?.kind === 'user' && text === '再加一句结论。' && value.result)
           plan = {
@@ -1653,12 +1659,17 @@ class ProbeAdapter extends LlmAdapter {
       }
       const file = join(cwd, 'result.md');
       if (goal.startsWith(lateJobGoal) && options.sessionId) {
+        const recordedEnd = goal.startsWith(recordedEndGoal);
         const latest = options.messages.findLast(
           (message) =>
             message.role === 'user' &&
             ['tool-jobs', 'user', 'super-bot'].includes(String(message.source?.kind)),
         );
-        if (latest && String(latest.source?.kind) === 'tool-jobs') {
+        if (
+          latest &&
+          String(latest.source?.kind) === 'tool-jobs' &&
+          (!recordedEnd || !previous.length)
+        ) {
           await new Promise<void>((release) =>
             this.stalled.set(options.sessionId!, { release, signal: options.signal }),
           );
@@ -1678,6 +1689,7 @@ class ProbeAdapter extends LlmAdapter {
               description: '合成资料读取等待',
               run_in_background: true,
               command:
+                (recordedEnd ? "printf 'ACTIVE_JOB\\n' > job-active.txt; " : '') +
                 "i=0; while [ ! -f release-late-job ]; do i=$((i+1)); [ $i -ge 1000 ] && exit 8; sleep .03; done; printf 'JOB_EFFECT_ONCE\\n' >> job-marker.txt; printf 'BASELINE_NATIVE_RESULT\\n'",
             });
             return;
@@ -1688,6 +1700,29 @@ class ProbeAdapter extends LlmAdapter {
           this.stalled.delete(options.sessionId);
           options.signal?.throwIfAborted();
           yield* probeText('旧轮测试完成。');
+          return;
+        }
+        if (recordedEnd) {
+          assert.match(body, /"effectUncertain":true/);
+          assert.ok(body.includes('RECORDED_END_FIRST_DIRECTION'));
+          assert.ok(body.includes('RECORDED_END_SECOND_DIRECTION'));
+          if (!calls.includes('read')) yield* probeTool('read', { file_path: marker });
+          else if (!calls.includes('write')) {
+            const receipt = later.find((message) => message.role === 'tool');
+            assert.ok(receipt?.role === 'tool' && !receipt.isError);
+            assert.match(messageText(receipt), /JOB_EFFECT_ONCE/);
+            yield* probeTool('write', {
+              file_path: file,
+              content: 'Independent report after readback.\n',
+            });
+          } else if (!calls.includes('super_bot_report'))
+            yield* probeTool('super_bot_report', {
+              kind: 'ready',
+              summary: '保留旧 Job 的本地记录，已写独立报告。',
+              checks: '已回读旧操作记录。',
+              files: [file],
+            });
+          else yield* probeText('独立报告已提交。');
           return;
         }
         assert.match(body, /effectUncertain":true/);

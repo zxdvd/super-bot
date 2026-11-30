@@ -137,10 +137,17 @@ function fixture(
     });
     events.push({ ...end, seq: 6 });
   }
-  const session = { id: run.sessionId, deriveMessages: () => [] };
+  const session = {
+    id: run.sessionId,
+    get seq() {
+      return events.length;
+    },
+    deriveMessages: () => [],
+  };
   const jobs: { id: string; owner: string; status: string }[] = [];
   const inbox = { nextTurn: [] as object[], nextStep: [] as object[] };
   const sent: UserMessage[] = [];
+  const claimed: object[] = [];
   const guards: ((exec: { name: string; arguments?: unknown }) => string | undefined)[] = [];
   const agent = {
     id: run.sessionId,
@@ -159,6 +166,7 @@ function fixture(
     },
     followup: (message: UserMessage) => {
       sent.push(message);
+      claimed.push(...inbox.nextStep.splice(0), message);
     },
     whenIdle: () => new Promise(() => {}),
   };
@@ -283,6 +291,7 @@ function fixture(
     calls: () => calls,
     execution,
     sent,
+    claimed,
     replacements,
     createRequests,
     guards,
@@ -637,14 +646,14 @@ test('the newest owner instruction waits for native activity and is then deliver
     text: '继续',
   };
   const first = store.saveRecoveryInstruction(task.id, f.version, initial);
-  f.inbox.nextStep.push({ source: { kind: 'tool-jobs', form: 'notice' } });
+  f.inbox.nextTurn.push({ source: { kind: 'tool-jobs', form: 'notice' } });
   const firstAttempt = await f
     .execution()
     .continueRecovery(task.id, first.task.rowVersion, manager.id, () => {});
   assert.equal(firstAttempt.status, 'waiting');
   assert.equal(f.execution().canWakeRecoveryContinuation(task.id), false);
   assert.equal(store.heldRuns()[0]?.id, run.id);
-  assert.equal(f.inbox.nextStep.length, 1);
+  assert.equal(f.inbox.nextTurn.length, 1);
   const latest = { ...initial, messageId: 'owner-latest', seq: 19, text: '  先只查新版本  ' };
   const saved = store.saveRecoveryInstruction(task.id, first.task.rowVersion, latest, 'read-only');
   assert.deepEqual(
@@ -663,7 +672,7 @@ test('the newest owner instruction waits for native activity and is then deliver
       .length,
     2,
   );
-  f.inbox.nextStep.pop(); // The native consumer, not recovery, settles the pending result.
+  f.inbox.nextTurn.pop(); // This notification already has its own native turn scheduled.
   assert.equal(f.execution().canWakeRecoveryContinuation(task.id), true);
   const resumed = await f
     .execution()
@@ -692,7 +701,7 @@ test('the newest owner instruction waits for native activity and is then deliver
 });
 
 for (const state of ['interrupted', 'aborted', 'unproven'] as const)
-  test(`${state} Worker waits for active Job and requires an attributable quiet end before continuing`, async (t) => {
+  test(`${state} Worker waits for active Job and continues after the original end is verified`, async (t) => {
     const f = fixture(t, undefined, state),
       { store, task, run, manager } = f;
     f.events[3]!.data.name = 'bash';
@@ -716,20 +725,114 @@ for (const state of ['interrupted', 'aborted', 'unproven'] as const)
 
     f.jobs[0]!.status = 'completed';
     const outcome = await next();
-    if (state === 'unproven') {
-      assert.equal(outcome.status, 'blocked');
-      assert.equal(outcome.code, 'recovery-unproven');
-      assert.equal(store.heldRuns()[0]?.id, run.id);
-      assert.equal(store.recoveryInstruction(task.id)?.runId, undefined);
-      assert.equal(f.sent.length, 0);
-    } else {
-      assert.equal(outcome.status, 'started');
-      assert.equal(store.heldRuns()[0]?.id, outcome.run?.id);
-      assert.equal(store.getRunInput(outcome.run!.id).content, source.text);
-      assert.equal((await next()).status, 'already-started');
-      assert.equal(f.sent.length, 1);
-    }
+    assert.equal(outcome.status, 'started');
+    assert.equal(outcome.run?.sessionId, run.sessionId);
+    assert.equal(store.getRun(run.id).state, 'interrupted');
+    assert.equal(store.runTurn(run.id)?.quiet, Number(state !== 'unproven'));
+    assert.equal(store.heldRuns()[0]?.id, outcome.run?.id);
+    assert.equal(store.getRunInput(outcome.run!.id).content, source.text);
+    assert.equal((await next()).status, 'already-started');
+    assert.equal(f.sent.length, 1);
   });
+
+test('saved direction survives restart, waiting for the exact old Job and its pending native result', async (t) => {
+  const f = fixture(t, undefined, 'unproven'),
+    { task, run, manager } = f;
+  const oldEnd = f.events[5]!;
+  f.events[3]!.data.name = 'bash';
+  const job = {
+    jobId: 'old-job',
+    owner: run.sessionId,
+    startedAt: 10,
+    kind: 'bash',
+    label: 'old file writer',
+    toolCall: { callId: 'read', rootCallId: 'read' },
+  };
+  f.events.splice(4, 2, { seq: 4, type: 'job/registered', data: job }, oldEnd);
+  const direction = f.store.saveRecoveryInstruction(
+    task.id,
+    f.version,
+    {
+      sessionId: manager.requestedSessionId,
+      messageId: 'stored-while-recovering',
+      seq: 17,
+      text: '检查原来的外部提交，另外写本地交接记录。',
+    },
+    'authorized-work',
+  );
+  const store = f.reopen(),
+    execution = f.execution(store);
+  const next = () =>
+    execution.continueRecovery(task.id, direction.task.rowVersion, manager.id, () => {});
+  assert.equal(f.jobs.length, 0);
+  const unknown = await next();
+  assert.equal(unknown.code, 'job-unknown');
+  assert.match(unknown.message, /old-job/);
+  assert.equal(store.heldRuns()[0]?.id, run.id);
+  assert.equal(f.sent.length, 0);
+
+  f.events.push({ seq: 6, type: 'turn/start', data: { turn: 2 } });
+  const settled = { ...job, status: 'completed', producerReported: true };
+  f.events.push({ seq: 7, type: 'job/settled', data: { ...settled, startedAt: 20 } });
+  assert.equal((await next()).code, 'job-unknown');
+  f.events[7]!.data = settled;
+  f.events.push({ seq: 8, type: 'approval/asked', data: { id: 'pending-approval' } });
+  const outstanding = await next();
+  assert.equal(outstanding.status, 'waiting');
+  assert.equal(outstanding.code, 'recovery-pending');
+  f.events.push({ seq: 9, type: 'approval/decided', data: { id: 'pending-approval' } });
+  const nativeResults = [
+    { id: 'job-result', source: { kind: 'tool-jobs', form: 'notice' } },
+    { id: 'child-result', source: { kind: 'subagent-settled', form: 'notice' } },
+  ];
+  const other = { id: 'other-input', source: { kind: 'user' } };
+  f.inbox.nextStep.push(...nativeResults, other);
+  assert.equal((await next()).code, 'session-busy');
+  assert.equal(store.heldRuns()[0]?.id, run.id);
+  assert.equal(f.sent.length, 0);
+  assert.deepEqual(f.inbox.nextStep, [...nativeResults, other]);
+
+  f.events.push({ seq: 10, type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } });
+  assert.equal(f.inbox.nextStep.pop(), other);
+  assert.equal(execution.canWakeRecoveryContinuation(task.id), true);
+  const reserve = store.reserveRecoveryContinuation.bind(store);
+  t.mock.method(store, 'reserveRecoveryContinuation', (...args: Parameters<typeof reserve>) => {
+    reserve(...args);
+    throw new Error('Synthetic crash before native dispatch');
+  });
+  await assert.rejects(next, /Synthetic crash before native dispatch/);
+  assert.equal(f.sent.length, 0);
+  assert.deepEqual(f.inbox.nextStep, nativeResults);
+
+  const reopened = f.reopen(),
+    resumed = f.execution(reopened);
+  const allocated = reopened.latestRun(task.id)!;
+  assert.equal(reopened.isUnsentDispatch(allocated), true);
+  resumed.resumeUnsentDispatches();
+  await resumed.whenReconciled();
+  assert.equal(allocated.sessionId, run.sessionId);
+  assert.equal(reopened.getRun(run.id).state, 'interrupted');
+  assert.equal(reopened.runTurn(run.id)?.quiet, 0);
+  assert.equal(reopened.heldRuns()[0]?.id, allocated.id);
+  assert.match(reopened.verifiedEndUncertainty(run.id) ?? '', /bash/);
+  const work = reopened.recoveryWorkPlan(allocated.id);
+  assert.equal(work?.context.effectUncertain, true);
+  assert.equal(work?.context.mode, 'authorized-work');
+  const text = f.sent[0]?.content[0];
+  assert.ok(text?.type === 'text');
+  assert.match(text.text, /check that exact target and track the original action/);
+  assert.match(text.text, /Continue independent authorized work/);
+  assert.deepEqual(f.claimed, [...nativeResults, f.sent[0]]);
+  assert.equal(
+    (
+      await f
+        .execution(f.reopen())
+        .continueRecovery(task.id, direction.task.rowVersion, manager.id, () => {})
+    ).status,
+    'already-started',
+  );
+  assert.equal(f.sent.length, 1);
+});
 
 test('a stored capacity wait and plain owner confirmation retain the last concrete direction', async (t) => {
   const f = fixture(t),

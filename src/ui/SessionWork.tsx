@@ -10,6 +10,8 @@ import {
   watchSessionBot,
   toggleSessionWork,
   watchSessionOrigin,
+  watchWorkerOwner,
+  type WorkerOwner,
   type FileTarget,
 } from './work-navigation.ts';
 import { activityLabel, useWorkFeed, WorkBadges } from './work/activity.tsx';
@@ -85,6 +87,45 @@ export function WorkButton({
     >
       工作
       <WorkBadges counts={counts} />
+    </button>
+  );
+}
+
+export function ReturnToBotButton({
+  api,
+  sessionId,
+  sidebar,
+  openManager,
+}: {
+  api: WorkspaceApi;
+  sessionId: string;
+  sidebar: ISidebarRight;
+  openManager: (botId: string, sessionId: string) => void;
+}) {
+  const [resolved, setResolved] = useState<{ owner: WorkerOwner; visit: AbortSignal }>();
+  const source = sidebar.mounted;
+  useEffect(
+    () =>
+      watchWorkerOwner(api, sessionId, source, (owner, visit) =>
+        setResolved(owner && visit ? { owner, visit } : undefined),
+      ),
+    [api, sessionId, source],
+  );
+  if (!resolved || resolved.visit.aborted || source.getSnapshot() !== sessionId) return null;
+  const { botId, botName, managerSessionId } = resolved.owner;
+  if (!managerSessionId) return null;
+  return (
+    <button
+      type="button"
+      title={`返回 ${botName}`}
+      onClick={() => {
+        if (resolved.visit.aborted || source.getSnapshot() !== sessionId) return;
+        if (!api.beginNavigation().aborted) openManager(botId, managerSessionId);
+      }}
+      style={{ ...buttonStyle, flexWrap: 'nowrap', maxWidth: 200 }}
+    >
+      <span aria-hidden="true">←</span>
+      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>返回 {botName}</span>
     </button>
   );
 }

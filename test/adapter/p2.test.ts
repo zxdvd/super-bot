@@ -2225,7 +2225,7 @@ for (const boundary of [
   'ended',
   'missing-end',
   'synthetic-end',
-  'denied-quiet',
+  'recorded-end',
   'active-job',
   'pending-approval',
   'unknown-write',
@@ -2291,7 +2291,7 @@ for (const boundary of [
         kind: 'shell',
         label: 'Example job',
       };
-      if (boundary === 'active-job' || boundary === 'ended')
+      if (boundary === 'active-job' || boundary === 'ended' || boundary === 'recorded-end')
         await f.emit({ type: 'job/registered', data: job }, worker.id);
       if (boundary === 'pending-approval')
         await f.emit(
@@ -2306,7 +2306,7 @@ for (const boundary of [
           },
           worker.id,
         );
-      const ledgerEnd = boundary === 'denied-quiet' ? worker.session.seq : null;
+      const ledgerEnd = boundary === 'recorded-end' ? worker.session.seq : null;
       if (ledgerEnd !== null) f.store.observeRunEnd(run.id, ledgerEnd, 'completed', false);
       // Preserve the native log while simulating loss of the plugin's turn/end observation.
       await f.execution.dispose();
@@ -2317,7 +2317,7 @@ for (const boundary of [
         );
       else if (boundary !== 'missing-end') await worker.finish();
       const workerSupplement = '保留 Worker 会话里的这条补充。';
-      if (boundary === 'ended') {
+      if (boundary === 'ended' || boundary === 'recorded-end') {
         await f.emit(
           { type: 'job/settled', data: { ...job, status: 'completed', producerReported: true } },
           worker.id,
@@ -2367,7 +2367,7 @@ for (const boundary of [
         await pump();
       }
 
-      const starts = boundary === 'ended' || boundary === 'unknown-write';
+      const starts = ['ended', 'recorded-end', 'unknown-write'].includes(boundary);
       const next = f.store.latestRun(task.id)!;
       if (starts) {
         assert.notEqual(next.id, run.id);
@@ -2378,14 +2378,15 @@ for (const boundary of [
         );
         assert.equal(f.store.recoveryInstruction(task.id)?.runId, next.id);
         assert.equal(f.store.getRun(run.id).state, 'interrupted');
-        assert.equal(f.store.runTurn(run.id)?.endSeq, null);
+        assert.equal(f.store.runTurn(run.id)?.endSeq, ledgerEnd);
+        if (boundary === 'recorded-end') assert.equal(f.store.runTurn(run.id)?.quiet, 0);
         assert.equal(f.store.getTask(task.id).controlMode, 'auto');
-        if (boundary === 'ended') {
+        if (boundary === 'ended' || boundary === 'recorded-end') {
           assert.deepEqual(
             f.store.workerSupplements(run).map(({ text }) => text),
             [workerSupplement],
           );
-        } else {
+        } else if (boundary === 'unknown-write') {
           const work = f.store.recoveryWorkPlan(next.id)?.context;
           assert.equal(work?.effectUncertain, true);
           assert.match(work?.priorEffectUncertainty ?? '', /bash/);

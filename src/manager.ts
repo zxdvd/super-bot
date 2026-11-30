@@ -1882,17 +1882,13 @@ export class Managers {
         },
         agent,
       );
-      if (
-        outcome.status === 'blocked' ||
-        outcome.code === 'capacity' ||
-        outcome.code === 'session-unavailable'
-      )
+      if (outcome.status === 'blocked' || outcome.status === 'waiting')
         this.continuationAttempts.set(task.id, {
           rowVersion: saved.task.rowVersion,
           managerSessionId: agent.id,
           waitingForCapacity: outcome.code === 'capacity',
           retryAt:
-            outcome.code === 'session-unavailable'
+            outcome.status === 'waiting' && outcome.code !== 'capacity'
               ? Date.now() + WORKER_SESSION_RETRY_MS
               : undefined,
         });
@@ -3726,13 +3722,11 @@ export class Managers {
         managerSessionId: sessionId,
         waitingForCapacity: outcome.code === 'capacity',
         retryAt:
-          outcome.code === 'session-unavailable' ? Date.now() + WORKER_SESSION_RETRY_MS : undefined,
+          outcome.status === 'waiting' && outcome.code !== 'capacity'
+            ? Date.now() + WORKER_SESSION_RETRY_MS
+            : undefined,
       });
-      if (
-        outcome.status === 'blocked' &&
-        outcome.code !== 'session-unavailable' &&
-        this.store.getTask(id).rowVersion === rowVersion
-      )
+      if (outcome.status === 'blocked' && this.store.getTask(id).rowVersion === rowVersion)
         this.store.enqueueManager(
           botId,
           `continuation-blocked:${instruction.id}`,

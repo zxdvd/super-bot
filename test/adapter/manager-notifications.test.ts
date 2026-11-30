@@ -40,8 +40,8 @@ function fixture(t: TestContext, options = { managerWakesPerHour: 20 }) {
     durable: any[] = [],
     hooks = new Map<string, Function>();
   let workerReady = true,
-    workerBlocked = false,
-    workerUnavailable = false;
+    workerBlocked = false;
+  let workerWait: string | undefined;
   const workerAttempts: string[] = [];
   let unsentSourceCheck: (source: ChatSource, botId: string) => boolean;
   let unsentRefreshCalls = 0;
@@ -162,10 +162,10 @@ function fixture(t: TestContext, options = { managerWakesPerHour: 20 }) {
     ) => {
       authorize();
       workerAttempts.push(taskId);
-      if (workerUnavailable)
+      if (workerWait)
         return {
           status: 'waiting',
-          code: 'session-unavailable',
+          code: workerWait,
           message: 'Synthetic temporary Worker failure',
         };
       if (workerBlocked) return { status: 'blocked', message: 'Synthetic exact blocker' };
@@ -332,8 +332,8 @@ function fixture(t: TestContext, options = { managerWakesPerHour: 20 }) {
     setWorkerBlocked: (value: boolean) => {
       workerBlocked = value;
     },
-    setWorkerUnavailable: (value: boolean) => {
-      workerUnavailable = value;
+    setWorkerWait: (code?: string) => {
+      workerWait = code;
     },
     workerReturned: (sessionId: string) =>
       hooks.get('agent/created')?.({
@@ -555,31 +555,32 @@ test('a previously unavailable Worker becoming available re-arms its exact saved
   }
 });
 
-test('temporary Worker failure retries the stored direction after an interval without a native event or model turn', async (t) => {
-  const f = fixture(t);
-  try {
-    f.ready();
-    const { task, run, instruction, finishRun } = f.pendingDirection();
-    finishRun();
-    f.setWorkerUnavailable(true);
-    await f.pulse();
-    assert.deepEqual(f.workerAttempts, [task.id]);
-    assert.equal(f.store.latestRun(task.id)?.id, run.id);
-    f.setWorkerUnavailable(false);
-    await f.pulse(29999);
-    assert.deepEqual(f.workerAttempts, [task.id]);
-    await f.pulse(1);
-    assert.deepEqual(f.workerAttempts, [task.id, task.id]);
-    const next = f.store.latestRun(task.id)!;
-    assert.equal(f.store.getRunInput(next.id).content, instruction.source.text);
-    assert.equal(f.store.recoveryInstruction(task.id)?.runId, next.id);
-    await f.pulse(60000);
-    assert.equal(f.store.taskRuns(task.id).length, 2);
-    assert.deepEqual(f.messages, []);
-  } finally {
-    await f.close();
-  }
-});
+for (const code of ['session-unavailable', 'job-unknown', 'child-unknown', 'recovery-pending'])
+  test(`temporary ${code} retries the stored direction after an interval without a native event or model turn`, async (t) => {
+    const f = fixture(t);
+    try {
+      f.ready();
+      const { task, run, instruction, finishRun } = f.pendingDirection();
+      finishRun();
+      f.setWorkerWait(code);
+      await f.pulse();
+      assert.deepEqual(f.workerAttempts, [task.id]);
+      assert.equal(f.store.latestRun(task.id)?.id, run.id);
+      f.setWorkerWait();
+      await f.pulse(29999);
+      assert.deepEqual(f.workerAttempts, [task.id]);
+      await f.pulse(1);
+      assert.deepEqual(f.workerAttempts, [task.id, task.id]);
+      const next = f.store.latestRun(task.id)!;
+      assert.equal(f.store.getRunInput(next.id).content, instruction.source.text);
+      assert.equal(f.store.recoveryInstruction(task.id)?.runId, next.id);
+      await f.pulse(60000);
+      assert.equal(f.store.taskRuns(task.id).length, 2);
+      assert.deepEqual(f.messages, []);
+    } finally {
+      await f.close();
+    }
+  });
 
 test('restart leaves a direction from a revoked Feishu binding unexecuted', async (t) => {
   const f = fixture(t);

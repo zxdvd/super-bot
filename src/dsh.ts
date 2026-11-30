@@ -36,12 +36,7 @@ import {
 } from '@deepseek-ai/dsh-llm';
 import type { Session } from '@deepseek-ai/dsh-session';
 import { isNativeOwner, messageText } from './dsh-chat-events.ts';
-import {
-  verifyRunBoundary,
-  verifyRunTurn,
-  verifyUnobservedRunEnd,
-  type RunEvent,
-} from './run-proof.ts';
+import { verifyInterruptedRunEnd, verifyRunTurn, type RunEvent } from './run-proof.ts';
 import { verifyLateJobs, verifyLateJobScope } from './dsh-late-job-proof.ts';
 import { SessionId } from '@deepseek-ai/dsh-session/types';
 import { realpath } from 'node:fs/promises';
@@ -162,6 +157,21 @@ function unknownPriorEffects(
   return notes.join(' ');
 }
 
+function recoveryInputKind(source: UserMessage['source']): RecoveryInputKind {
+  switch (String(source.kind)) {
+    case 'user':
+      return 'human';
+    case 'super-bot':
+      return 'task';
+    case 'tool-jobs':
+      return 'form' in source && source.form === 'notice' ? 'job-result' : 'other';
+    case 'subagent-settled':
+      return 'child-result';
+    default:
+      return 'other';
+  }
+}
+
 function recoveryInputs(agent: Agent): RecoveryInput[] {
   const counts = new Map<string, RecoveryInput>();
   for (const [queue, messages] of [
@@ -169,21 +179,7 @@ function recoveryInputs(agent: Agent): RecoveryInput[] {
     ['next-step', agent.inbox.nextStep],
   ] as const) {
     for (const { source } of messages) {
-      let kind: RecoveryInputKind = 'other';
-      switch (String(source.kind)) {
-        case 'user':
-          kind = 'human';
-          break;
-        case 'super-bot':
-          kind = 'task';
-          break;
-        case 'tool-jobs':
-          if ('form' in source && source.form === 'notice') kind = 'job-result';
-          break;
-        case 'subagent-settled':
-          kind = 'child-result';
-          break;
-      }
+      const kind = recoveryInputKind(source);
       const key = `${queue}:${kind}`,
         count = counts.get(key);
       if (count) count.count++;
@@ -195,6 +191,16 @@ function recoveryInputs(agent: Agent): RecoveryInput[] {
 
 function hasPendingChildResult(agent: Agent): boolean {
   return agent.inbox.nextStep.some((message) => String(message.source.kind) === 'subagent-settled');
+}
+
+function hasPendingWorkerInput(agent: Agent, acceptNativeResults = false): boolean {
+  const { nextTurn, nextStep } = agent.inbox;
+  if (nextTurn.length) return true;
+  if (!acceptNativeResults) return nextStep.length > 0;
+  return nextStep.some(({ source }) => {
+    const kind = recoveryInputKind(source);
+    return kind !== 'job-result' && kind !== 'child-result';
+  });
 }
 
 type NativeAgentRegistry = Pick<Context['agents'], 'list'> & {
@@ -1027,7 +1033,7 @@ export class DshExecution {
           if ('error' in resolved)
             throw new AppError('session-not-found', '原生 Worker 不存在，已保留未发送的输入。');
           const agent = resolved.agent;
-          this.assertQuiet(agent);
+          this.assertQuiet(agent, this.store.getRunInput(run.id).kind === 'continuation');
           this.assertDirectory(agent, binding.cwd);
           configureRole(
             this.ctx,
@@ -1507,8 +1513,8 @@ export class DshExecution {
       }
     }
   }
-  private assertQuiet(agent: Agent): void {
-    if (agent.status !== 'idle' || agent.inbox.nextTurn.length || agent.inbox.nextStep.length)
+  private assertQuiet(agent: Agent, acceptNativeResults = false): void {
+    if (agent.status !== 'idle' || hasPendingWorkerInput(agent, acceptNativeResults))
       throw new AppError('session-busy', '任务会话有活动或待处理输入，请先在原生会话核对。');
     this.assertExternalQuiet(agent);
   }
@@ -1716,7 +1722,7 @@ export class DshExecution {
         authorize();
         this.checkReviewSources(run);
         this.store.dispatchBinding(this.store.getRun(run.id));
-        this.assertQuiet(agent);
+        this.assertQuiet(agent, this.store.getRunInput(run.id).kind === 'continuation');
         this.assertDirectory(agent, b.cwd);
         if (!this.store.reviewWatches.preflight(run.id, snapshot, generation))
           return this.store.getRun(run.id);
@@ -2588,7 +2594,12 @@ export class DshExecution {
           this.ctx.jobs
             .list(SessionId(owner))
             .filter((job) => job.owner === owner)
-            .map((job) => ({ id: job.id, sessionId: owner, status: job.status })),
+            .map((job) => ({
+              id: job.id,
+              sessionId: owner,
+              status: job.status,
+              ...(job.label && { label: job.label }),
+            })),
         );
       } catch {
         /* The native Job registry could not answer this observation. */
@@ -2605,18 +2616,22 @@ export class DshExecution {
       },
     };
   }
-  private assertRecoveryQuiet(agent: Agent, runId?: string): void {
+  private assertRecoveryQuiet(agent: Agent, runId?: string, acceptNativeResults = false): void {
     if (this.ctx.agents.get(agent.id) !== agent)
       throw new AppError('session-unavailable', '执行会话已离开原生运行时，请重新核对。');
     if (runId && (this.running.has(runId) || this.finishing.has(runId)))
       throw new AppError('run-active', '旧执行仍在清理或结算，请稍后核对。');
-    if (agent.status !== 'idle' || agent.inbox.nextTurn.length || agent.inbox.nextStep.length) {
+    if (agent.status !== 'idle' || hasPendingWorkerInput(agent, acceptNativeResults)) {
       throw new AppError('session-busy', '任务会话有活动或待处理输入，请先在原生会话核对。');
     }
     const { jobs, subtree } = this.observeRecoveryActivity(agent.id, agent, runId);
     if (!jobs) throw new AppError('job-unknown', '原生 Job 状态无法确认，保留执行占用。');
-    if (jobs.some((job) => job.status === 'running' || job.status === 'stopping'))
-      throw new AppError('job-active', '后台工作尚未停止，不能核对或继续。');
+    const activeJob = jobs.find((job) => job.status === 'running' || job.status === 'stopping');
+    if (activeJob)
+      throw new AppError(
+        'job-active',
+        `原 Worker 的后台 Job ${activeJob.id} 尚未停止，接续等待该作业收敛。`,
+      );
     if (subtree.state === 'active')
       throw new AppError('child-active', '会话仍有子 Agent 或子树清理，请先通过原生会话核对。');
     this.assertObservedTreeQuiet(runId ? this.treeChecks.get(runId) : undefined);
@@ -2982,8 +2997,7 @@ export class DshExecution {
     if (
       agent &&
       (agent.status !== 'idle' ||
-        agent.inbox.nextTurn.length ||
-        agent.inbox.nextStep.length ||
+        hasPendingWorkerInput(agent, true) ||
         this.recoveryTreeChecks.has(agent))
     )
       return false;
@@ -2998,15 +3012,14 @@ export class DshExecution {
       input = this.store.getRunInput(run.id);
     if (input.state !== 'entered' || !proof)
       throw new AppError('recovery-unproven', '尚未找到可归属的旧轮结束证据，保留旧轮占用。');
-    if (proof.endSeq !== null && proof.quiet !== 1)
-      throw new AppError('recovery-unproven', run.note ?? '原轮已经结束，后台或子树收敛尚未确认。');
-    const events = await readRunEvents(this.ctx, run, agent.session);
-    if (proof.endSeq !== null) {
-      verifyRunBoundary(run, input, proof, events);
-      return;
-    }
-
-    const end = verifyUnobservedRunEnd(run, input, proof, events);
+    const events = await readRunEvents(this.ctx, run, agent.session).catch((error) => {
+      if (error instanceof AppError) throw error;
+      throw new AppError(
+        'session-unavailable',
+        '暂时无法读取原 Worker 的持久会话，已保存指示将稍后重试。',
+      );
+    });
+    const end = verifyInterruptedRunEnd(run, input, proof, events);
     const checks = this.inspectRecoveryTools(run, cwd, { ...proof, ...end }, events);
     // A successful native file operation has its own result. Other possible effects
     // are carried into continuation separately from whether the old process ended.
@@ -3128,7 +3141,8 @@ export class DshExecution {
             throw new AppError('session-not-found', '找不到当前关联的 Worker 会话。');
           const agent = resolved.agent,
             tree = originalService(this.nativeSubagents());
-          this.assertRecoveryQuiet(agent, run.id);
+          // Native followup pulls next-step notices into the same first step as the saved input.
+          this.assertRecoveryQuiet(agent, run.id, true);
           this.assertDirectory(agent, binding.cwd);
           const mode = instruction.mode;
           if (!mode) return { status: 'blocked', message: '当前没有新的已授权后续指示。' };
@@ -3138,20 +3152,18 @@ export class DshExecution {
           validate();
           await this.confirmRecoveryTree(agent);
           validate();
-          this.assertRecoveryQuiet(agent, run.id);
+          this.assertRecoveryQuiet(agent, run.id, true);
           this.assertDirectory(agent, binding.cwd);
           if (tree !== originalService(this.nativeSubagents()))
             throw new AppError('child-unknown', '原生子树服务已变更，请重新核对。');
-          if (interrupted) {
-            if (readback) {
-              if (agent.id !== run.sessionId || agent.session.seq !== readback.events.length)
-                throw new AppError(
-                  'session-unavailable',
-                  '原生会话核对期间发生变化，已保存指示将稍后重试。',
-                );
-              this.readBackWorkerSupplements(run.sessionId, readback.events, readback.startSeq);
-            }
-            this.store.verifyInterruptedEnd(taskId, rowVersion, managerId, readback?.end);
+          if (readback) {
+            if (agent.id !== run.sessionId || agent.session.seq !== readback.events.length)
+              throw new AppError(
+                'session-unavailable',
+                '原生会话核对期间发生变化，已保存指示将稍后重试。',
+              );
+            this.readBackWorkerSupplements(run.sessionId, readback.events, readback.startSeq);
+            this.store.verifyInterruptedEnd(taskId, rowVersion, managerId, readback.end);
             rowVersion = this.store.getTask(taskId).rowVersion;
           }
           if (this.store.dispatchBlocker(taskId)) return waitForCapacity();
@@ -3251,8 +3263,11 @@ export class DshExecution {
             'session-busy',
             'session-unavailable',
             'job-active',
+            'job-unknown',
             'child-active',
+            'child-unknown',
             'capacity',
+            'recovery-pending',
           ].includes(error.code);
           return {
             status: waiting ? 'waiting' : 'blocked',
