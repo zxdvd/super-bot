@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { AppError } from '../src/model.ts';
 import { parseReviewUrl, readReview, reviewUrlInText } from '../src/review-source.ts';
 import { gitLabHttp, type GitLabReply } from '../src/gitlab-client.ts';
 
@@ -448,4 +452,99 @@ test('SSH uses one scoped noninteractive query; handles votes, old published com
     }),
   );
   assert.equal(called, false);
+});
+
+test('unconfigured Gerrit uses only the CR host, native SSH routing and scoped identities', async (t) => {
+  withEnv(t, 'SUPER_BOT_GERRIT_USER', 'legacy');
+  withEnv(t, 'SUPER_BOT_GERRIT_TOKEN', 'legacy-secret');
+  withEnv(t, 'SUPER_BOT_GERRIT_REVIEW_USERNAME', 'reviewer');
+  const target = parseReviewUrl(gerrit.url.replace('cr.example', 'cr.example:8443'));
+  const row = {
+    url: target.url,
+    project: target.project,
+    number: target.number,
+    lastUpdated: 30,
+    status: 'NEW',
+    currentPatchSet: { number: 1, revision: head },
+    patchSets: [{ number: 1, revision: head }],
+    comments: [{ reviewer: { username: 'reviewer' }, message: 'Check this', timestamp: 5 }],
+  };
+  async function read(effective: string, expectedPorts: string[], errorCode?: string) {
+    const ports: string[] = [];
+    try {
+      return await readReview(target, {}, signal, {
+        request: async () => assert.fail('unexpected HTTP request'),
+        ssh: async (args) => {
+          assert.equal(args[args.indexOf('--') + 1], 'cr.example');
+          if (args[0] === '-G') return effective;
+          assert.equal(args.at(-1), 'change:37');
+          ports.push(args.includes('-p') ? args[args.indexOf('-p') + 1] : 'native');
+          if (errorCode && ports.length === 1) throw new AppError(errorCode, 'fixture');
+          return [row, { type: 'stats', rowCount: 1 }].map((r) => JSON.stringify(r)).join('\n');
+        },
+      });
+    } finally {
+      assert.deepEqual(ports, expectedPorts);
+    }
+  }
+  const ordinary = 'hostname cr.example\nport 22\n';
+  assert.match(Object.values((await read(ordinary, ['29418'])).facts).join(), /Check this/);
+  await read('hostname cr.example\nport 2202\n', ['native']);
+  await read('hostname route.example\nport 22\n', ['native']);
+  await read(ordinary, ['29418', 'native'], 'review-ssh-connect');
+  await assert.rejects(read(ordinary, ['29418'], 'review-ssh'), { code: 'review-ssh' });
+  for (const [candidate, options] of [
+    [gerrit, {}],
+    [target, { gerritSshHost: 'alias-without-origin' }],
+    [target, { gerritObserverOrigin: 'invalid' }],
+  ] as const) {
+    await assert.rejects(
+      readReview(candidate, options, signal, {
+        request: async () => assert.fail('unexpected HTTP request'),
+        ssh: async () => assert.fail('unexpected SSH command'),
+      }),
+      { code: 'review-origin' },
+    );
+  }
+});
+
+test('unconfigured GitLab uses the exact host login and reads public MRs anonymously', async (t) => {
+  const bin = mkdtempSync(join(tmpdir(), 'review-glab-'));
+  t.after(() => rmSync(bin, { recursive: true, force: true }));
+  // Simulate glab with a host login and a top-level token fallback for other hosts.
+  writeFileSync(
+    join(bin, 'glab'),
+    `#!/bin/sh
+case "$*" in
+  'config get token --host lab.example') echo host-login-for-fixture ;;
+  'config get token'*) echo global-for-other-hosts ;;
+  *) exit 1 ;;
+esac
+`,
+    { mode: 0o700 },
+  );
+  withEnv(t, 'PATH', bin);
+  withEnv(t, 'SUPER_BOT_GITLAB_READ_TOKEN', 'explicit-token-for-other-host');
+  const publicMr = parseReviewUrl(gitlab.url.replace('lab.example', 'public.example'));
+  let expired = false;
+  const seen: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: URL, options: RequestInit) => {
+    const target = url.origin === publicMr.origin ? publicMr : gitlab;
+    assert.equal(url.origin, target.origin);
+    assert.equal(options.method, 'GET');
+    assert.equal(options.redirect, 'error');
+    const token = new Headers(options.headers).get('PRIVATE-TOKEN');
+    if (token) {
+      assert.equal(target, gitlab);
+      assert.equal(token, 'host-login-for-fixture');
+    }
+    seen.push(token ? 'scoped' : 'anonymous');
+    if (expired && token) return new Response(null, { status: 401 });
+    return Response.json({ ...mr, state: 'closed', web_url: target.url });
+  });
+  for (const target of [gitlab, publicMr])
+    assert.equal((await readReview(target, {}, signal)).state, 'closed');
+  expired = true;
+  assert.equal((await readReview(gitlab, {}, signal)).state, 'closed');
+  assert.deepEqual(seen, ['scoped', 'anonymous', 'scoped', 'anonymous']);
 });

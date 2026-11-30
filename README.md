@@ -270,22 +270,15 @@ DSH 的原生变更视图会包含同一轮期间工作树中的其他编辑，�
 
 在原 Bot 聊天里可以说「持续跟进 https://review.example.org/c/team/api/+/42 到合并。在这个仓库可改代码、跑测试、上传 patchset 并回复评论；涉及兼容性取舍就问我」。可以只授权分析。新意见回到同一项 Task 和 Worker。Bot 会保留原指示，汇总本轮处置，在需要你决定时回到原聊。打开任务可看到最后一次成功读取、待处理数、最近处置及读取故障。
 
-GitLab 沿用上面的 HTTPS 实例和读取身份。Gerrit 新跟进默认通过宿主的 OpenSSH 执行一次只读 `gerrit query`。设置 `gerritObserverOrigin` 为评审链接的 HTTPS 来源，默认连接同一主机的 29418 端口。日常已使用 SSH 别名时，把 `gerritSshHost` 设为那个别名；SSH 的用户名、端口、跳板和密钥沿用宿主账号的 SSH 配置及可用的 ssh-agent。宿主需已信任该实例的主机指纹。
+常规跟进无需填写 Super Bot 配置。在原聊天发评审链接并委托跟进即可。私有 GitLab MR 复用运行 Super Bot 的账号在该主机的 `glab` 登录，公开 MR 可以匿名读取。Gerrit 从 CR 链接取得主机，运行只读的 `ssh … gerrit query`，沿用宿主已有的 SSH 用户、密钥、跳板和已信任的主机指纹。
 
-下面是 Super Bot 插件的全局配置示例。轮询选项同时适用于本端所有 GitLab MR 和 Gerrit CR。
+Gerrit 优先沿用本机配置的主机映射和自定义端口。普通同名主机使用 Gerrit 的标准端口 29418，连接不可达时再试 OpenSSH 的 22 端口。若网页主机与日常使用的 SSH 别名不同，可将 `gerritObserverOrigin` 设为网页的 HTTPS 来源、`gerritSshHost` 设为对应别名。显式指定实例后只跟进该 Gerrit 实例。
 
-```yaml
-gerritObserverOrigin: https://review.example.org
-gerritSshHost: work-review
-reviewPollSeconds: 60
-reviewStaleDays: 14
-```
-
-- `reviewPollSeconds` 为正常检查间隔，默认 60 秒，可设 5～86400 秒。读取失败会逐步退避。
+- 所有 GitLab MR 和 Gerrit CR 默认每 5 分钟轮询一次。可选的全局 `reviewPollSeconds` 接受 5～86400 秒。读取失败会逐步退避。
 - `reviewStaleDays` 默认 14 天，设为 0 可关闭自动停查。首次成功读回或恢复后开始计时，评审版本、平台更新时间、意见、票分等变化会重新计时。到期时会再完整读一次；开放评审没有待处理意见、执行或本人问题时，标记闲置并暂停。任务面板的「恢复自动管理」或原聊天的恢复指示可在同一 Task 上重新启动。读取失败不能证明评审闲置。
 - Gerrit SSH 查询返回当前 patchset 的票分、变更消息、各版本已发表的行内意见及提交记录。标准 SSH 格式省略线程解决状态，Worker 需要结合当前版本判断意见是否仍适用。GitLab 跟踪讨论、变更请求及当前 head 的失败流水线。
-- 旧版已经成功读取的 Gerrit Task 继续使用原 REST 通道，以保留评论身份和处理回执。新任务若保留了显式的 HTTP 凭据且未指定 SSH 别名，也沿用 REST。REST 的公开项目可匿名读取，私有项目需要宿主的 `SUPER_BOT_GERRIT_USER` 和 `SUPER_BOT_GERRIT_TOKEN`。已绑定的读取通道会随 Task 保存。
-- Worker 代表固定账号发言时，可设置 `SUPER_BOT_GITLAB_REVIEW_ACCOUNT_ID` 或 `SUPER_BOT_GERRIT_REVIEW_ACCOUNT_ID` 排除自己的回复；Gerrit SSH 只提供用户名时可设置 `SUPER_BOT_GERRIT_REVIEW_USERNAME`。外部写入沿用 Worker 工具和本次授权。
+- 旧版已经成功读取的 Gerrit Task 继续使用原 REST 通道，以保留评论身份和处理回执。新任务若显式绑定了该实例并保留 HTTP 凭据，且未指定 SSH 别名，也沿用 REST。REST 的公开项目可匿名读取，私有项目需要宿主的 `SUPER_BOT_GERRIT_USER` 和 `SUPER_BOT_GERRIT_TOKEN`。已绑定的读取通道会随 Task 保存。
+- 需要排除固定 Worker 账号的回复时，可为显式绑定的实例设置 `SUPER_BOT_GITLAB_REVIEW_ACCOUNT_ID` 或 `SUPER_BOT_GERRIT_REVIEW_ACCOUNT_ID`。Gerrit SSH 只提供用户名时可设置 `SUPER_BOT_GERRIT_REVIEW_USERNAME`。外部写入沿用 Worker 工具和本次授权。
 
 合入后以确认的提交或 patchset 验收，关闭或 abandoned 会记录目标未达成。[方案和验收](specs/changes/2026-11-review-followup/README.md)
 

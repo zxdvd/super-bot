@@ -78,7 +78,9 @@ async function fixture(base) {
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 const args=process.argv.slice(2);
-assert.deepEqual(args.slice(args.indexOf('--')+1),['fixture-review','gerrit','query','--format=JSON','--current-patch-set','--patch-sets','--comments','--submit-records','--','change:43']);
+if(args[0]==='-G'){assert.deepEqual(args,['-G','--','127.0.0.1']);console.log('hostname 127.0.0.1\\nport 22');process.exit(0)}
+assert.equal(args[args.indexOf('-p')+1],'29418');
+assert.deepEqual(args.slice(args.indexOf('--')+1),['127.0.0.1','gerrit','query','--format=JSON','--current-patch-set','--patch-sets','--comments','--submit-records','--','change:43']);
 console.log(readFileSync(new URL('./change.json',import.meta.url),'utf8'));
 console.log(JSON.stringify({type:'stats',rowCount:1,moreChanges:false}));
 `,
@@ -141,6 +143,7 @@ export async function smokeReviewWatch({
   data,
   base,
   configure,
+  patch,
   launch,
   stop,
   call,
@@ -183,8 +186,9 @@ export async function smokeReviewWatch({
       label,
       attempts,
     );
-  const restart = async (label) => {
+  const restart = async (label, settings) => {
     await stop('web', true);
+    if (settings) await patch('web', settings);
     // Advance only the due timestamp in the stopped test ledger. Preserve the real adapter,
     // scheduler, ownership checks, frozen batches, receipts and native session history.
     const db = new DatabaseSync(join(data, 'ledger.sqlite'));
@@ -212,16 +216,13 @@ export async function smokeReviewWatch({
         api: f.origin + mrPath.replace('fixture/docs', 'fixture%2Fdocs'),
       }),
     );
-    await configure('web', {
+    const settings = {
       hmr: false,
       fullAccess: true,
       allowedRoots: [roots],
       managerWakesPerHour: 100,
-      gitLabObserverOrigin: f.origin,
-      gerritObserverOrigin: f.origin,
-      gerritSshHost: 'fixture-review',
-      reviewPollSeconds: 8,
-    });
+    };
+    await configure('web', settings);
     host = await start('intake');
     bot = await makeBot(host, '持续跟进原始评审');
     await probe(host, 'select-test-model', bot.managerId);
@@ -241,6 +242,7 @@ export async function smokeReviewWatch({
     const gl = await submit('GITLAB', f.mr.web_url);
     const ge = await submit('GERRIT', f.origin + '/c/' + project + '/+/43');
     const waiting = await watch(gl, (s) => s.reviewWatch?.state === 'open', 'GitLab baseline');
+    assert.equal(waiting.reviewWatch.nextCheckAt - waiting.reviewWatch.observedAt, 300_000);
     assert.equal(waiting.runHeld, false);
     assert.equal(runs(waiting), 0);
     const question = await watch(
@@ -277,8 +279,13 @@ export async function smokeReviewWatch({
       'Both native owner requests reached their providers; clean MR waits without a run, the original chat answered the Gerrit vote-only question and resumed its Worker.',
     );
 
+    // The remaining rounds exercise an explicit short interval and a known Worker account.
     f.threads.push(thread('thread-one', note(101, 'HOLD_REVIEW_ONE')));
-    await restart('round-one');
+    await restart('round-one', {
+      ...settings,
+      gitLabObserverOrigin: f.origin,
+      reviewPollSeconds: 8,
+    });
     const first = await wait(
       async () => {
         const d = await status(gl);

@@ -21,6 +21,7 @@ import { startReloadHost } from './dev-reload-host.ts';
 import { ReloadAdmission } from './reload-admission.ts';
 import { readEvidence } from './evidence.ts';
 import { Store } from './store.ts';
+import { DEFAULT_REVIEW_POLL_SECONDS } from './store/review-watches.ts';
 import { startStageObservation } from './gitlab-observer.ts';
 import { BotMemory } from './bot-memory.ts';
 import { DshExecution } from './dsh.ts';
@@ -103,15 +104,15 @@ export const Config = Schema.object({
       '默认开启 Bot 查询工具（含 Shell）及 Worker 原生 Full Access；false 关闭 Bot 原生工具并将 Worker 限为任务目录文件工具',
     ),
   gerritObserverOrigin: Schema.string().description(
-    '允许持续跟进的 Gerrit HTTPS 实例，例如 https://review.example.com',
+    '可选。仅跟进此 Gerrit HTTPS 实例，并将专用 SSH 别名或旧 HTTP 凭据绑定到它。',
   ),
   gerritSshHost: Schema.string().description(
-    'Gerrit 的 SSH 别名，例如 work-review；用户、端口和身份沿用本机 OpenSSH 配置。省略时使用实例主机的 29418 端口。',
+    '可选。为上述实例指定已有的 SSH 别名。默认从 CR 链接取主机，沿用本机 OpenSSH 身份。',
   ),
   reviewPollSeconds: Schema.natural()
     .min(5)
     .max(86400)
-    .default(60)
+    .default(DEFAULT_REVIEW_POLL_SECONDS)
     .description('本端所有 Gerrit CR / GitLab MR 正常轮询间隔（秒）'),
   reviewStaleDays: Schema.natural()
     .max(3650)

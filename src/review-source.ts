@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { promisify } from 'node:util';
 import { AppError } from './model.ts';
-import { gitLabReader, readJsonBody, type GitLabRequest } from './gitlab-client.ts';
+import { gitLabHttp, gitLabReader, readJsonBody, type GitLabRequest } from './gitlab-client.ts';
 import { gitLabObservationOrigin } from './work-stage.ts';
 
 export type ReviewTarget = {
@@ -446,8 +446,17 @@ async function gerritSnapshot(
 const sshExec = promisify(execFile);
 async function runGerritQuery(args: string[], signal: AbortSignal) {
   try {
+    // SSH may inherit SendEnv rules from the local config.
+    const env = Object.fromEntries(
+      Object.entries(process.env).filter(
+        ([key]) =>
+          !key.startsWith('SUPER_BOT_') &&
+          !['GITLAB_TOKEN', 'GITLAB_ACCESS_TOKEN', 'OAUTH_TOKEN', 'CI_JOB_TOKEN'].includes(key),
+      ),
+    );
     const { stdout } = await sshExec('ssh', args, {
       cwd: '/',
+      env: { ...env, LC_ALL: 'C' },
       encoding: 'utf8',
       timeout: 12_000,
       killSignal: 'SIGKILL',
@@ -455,16 +464,22 @@ async function runGerritQuery(args: string[], signal: AbortSignal) {
       signal,
     });
     return stdout;
-  } catch {
+  } catch (error) {
     signal.throwIfAborted();
+    const failed = error as { code?: number; stderr?: string };
+    const unreachable =
+      failed.code === 255 &&
+      /^ssh: connect to host .+ port \d+: (?:Connection refused|Connection timed out|Operation timed out|No route to host)$/m.test(
+        failed.stderr ?? '',
+      );
     throw new AppError(
-      'review-ssh',
+      unreachable ? 'review-ssh-connect' : 'review-ssh',
       'Gerrit SSH 查询失败，请核对 SSH 主机、已知主机指纹、账号权限和 ssh-agent。',
     );
   }
 }
 
-function sshReviewer(value: unknown) {
+function sshReviewer(value: unknown, bound: boolean) {
   const a = object(value);
   const identity =
     a.accountId != null ? String(id(a.accountId)) : str(a.username ?? a.email ?? a.name);
@@ -472,9 +487,10 @@ function sshReviewer(value: unknown) {
     identity,
     name: str(a.username ?? a.name ?? a.email ?? identity),
     own:
-      (a.accountId != null && identity === process.env.SUPER_BOT_GERRIT_REVIEW_ACCOUNT_ID) ||
-      (typeof a.username === 'string' &&
-        a.username === process.env.SUPER_BOT_GERRIT_REVIEW_USERNAME),
+      bound &&
+      ((a.accountId != null && identity === process.env.SUPER_BOT_GERRIT_REVIEW_ACCOUNT_ID) ||
+        (typeof a.username === 'string' &&
+          a.username === process.env.SUPER_BOT_GERRIT_REVIEW_USERNAME)),
   };
 }
 
@@ -493,6 +509,7 @@ function sameSshChange(url: unknown, target: ReviewTarget): boolean {
 async function gerritSshSnapshot(
   target: ReviewTarget,
   alias: string | undefined,
+  bound: boolean,
   signal: AbortSignal,
   query = runGerritQuery,
 ): Promise<ReviewSnapshot> {
@@ -503,17 +520,20 @@ async function gerritSshSnapshot(
     )
   )
     throw new AppError('review-ssh-host', '请填写本机 SSH 主机别名或 user@host。');
-  const args = [
+  const options = [
     '-nT',
     '-o',
     'BatchMode=yes',
+    '-o',
+    'ConnectTimeout=4',
     '-o',
     'StrictHostKeyChecking=yes',
     '-o',
     'ClearAllForwardings=yes',
     '-o',
     'ForwardAgent=no',
-    ...(alias ? [] : ['-p', '29418']),
+  ];
+  const command = [
     '--',
     hostname,
     'gerrit',
@@ -526,7 +546,24 @@ async function gerritSshSnapshot(
     '--',
     'change:' + target.number,
   ];
-  const lines = (await query(args, signal)).trim().split('\n');
+  // OpenSSH reports 22 for both an explicit Port 22 and its built-in default.
+  // Prefer Gerrit's standard port in that case, then try native 22 only if it was unreachable.
+  const effective = alias ? '' : await query(['-G', '--', hostname], signal);
+  const useGerritPort =
+    /^port 22$/m.test(effective) && effective.split('\n').includes('hostname ' + hostname);
+  let output: string;
+  if (useGerritPort) {
+    try {
+      output = await query([...options, '-p', '29418', ...command], signal);
+    } catch (error) {
+      if (!(error instanceof AppError && error.code === 'review-ssh-connect')) throw error;
+      signal.throwIfAborted();
+      output = await query([...options, ...command], signal);
+    }
+  } else {
+    output = await query([...options, ...command], signal);
+  }
+  const lines = output.trim().split('\n');
   if (lines.length !== 2) throw invalid();
   const row = object(JSON.parse(lines[0])),
     stats = object(JSON.parse(lines[1]));
@@ -553,7 +590,7 @@ async function gerritSshSnapshot(
       score = String(vote.value);
     if (!/^-?\d+$/u.test(score)) throw invalid();
     if (Number(score) >= 0) continue;
-    const actor = sshReviewer(vote.by);
+    const actor = sshReviewer(vote.by, bound);
     put(
       facts,
       'vote:' + label + ':' + actor.identity,
@@ -583,7 +620,7 @@ async function gerritSshSnapshot(
       /^Build (?:failed|successful|succeeded|started|aborted)\b/iu.test(body)
     )
       continue;
-    const actor = sshReviewer(m.reviewer);
+    const actor = sshReviewer(m.reviewer, bound);
     if (!actor.own)
       addComment(
         'message',
@@ -596,7 +633,7 @@ async function gerritSshSnapshot(
     const n = id(Number(p.number));
     for (const raw of array(p.comments ?? [])) {
       const c = object(raw),
-        actor = sshReviewer(c.reviewer),
+        actor = sshReviewer(c.reviewer, bound),
         file = str(c.file),
         body = str(c.message);
       if (actor.own) continue;
@@ -664,17 +701,31 @@ export async function readReview(
         ? process.env.SUPER_BOT_GITLAB_REVIEW_ACCOUNT_ID
         : undefined;
     const read =
-      io.gitlab ?? (await gitLabReader(target.origin, config.gitLabObserverOrigin, signal));
+      io.gitlab ??
+      (await gitLabReader(
+        target.origin,
+        config.gitLabObserverOrigin,
+        signal,
+        gitLabHttp(target.origin, undefined, io.request),
+      ));
     snapshot = await gitlabSnapshot(target, signal, read, own);
   } else {
-    if (gitLabObservationOrigin(config.gerritObserverOrigin) !== target.origin)
-      throw new AppError('review-origin', '本端未配置此 Gerrit HTTPS 来源。');
+    const bound = gitLabObservationOrigin(config.gerritObserverOrigin) === target.origin;
+    if (
+      !bound &&
+      (config.gerritObserverOrigin || config.gerritSshHost || target.gerritTransport === 'rest')
+    )
+      throw new AppError(
+        'review-origin',
+        '此 Gerrit 来源与配置不匹配。专用 SSH 别名或旧 REST 跟进需要绑定对应的 HTTPS 实例。',
+      );
     const useSsh = target.gerritTransport
       ? target.gerritTransport === 'ssh'
-      : !!config.gerritSshHost ||
+      : !bound ||
+        !!config.gerritSshHost ||
         !(process.env.SUPER_BOT_GERRIT_USER || process.env.SUPER_BOT_GERRIT_TOKEN);
     snapshot = useSsh
-      ? await gerritSshSnapshot(target, config.gerritSshHost, signal, io.ssh)
+      ? await gerritSshSnapshot(target, config.gerritSshHost, bound, signal, io.ssh)
       : await gerritSnapshot(
           target,
           signal,

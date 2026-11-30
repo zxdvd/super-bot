@@ -16,4 +16,6 @@
 
 [本次验收记录](evidence.md)
 
-全局 `reviewPollSeconds` 默认 60 秒，`reviewStaleDays` 默认 14 天，0 关闭停查。最后一次完整读回确认持续无变化且没有待处置工作后，开放评审进入闲置暂停。本人恢复后立即复读，重启保留期间与原 Task。平台字段见 [Gerrit SSH query](https://gerrit-review.googlesource.com/Documentation/cmd-query.html) 和 [Gerrit JSON 字段](https://gerrit-review.googlesource.com/Documentation/json.html)。
+默认从真人授权的评审链接取实例，GitLab 使用该主机已有的 glab 登录或匿名读取，Gerrit 使用本机 SSH。显式设置的 Gerrit 实例继续限制来源，专用别名和旧 HTTP 凭据仅用于绑定的实例。
+
+全局 `reviewPollSeconds` 默认 300 秒（5 分钟），`reviewStaleDays` 默认 14 天，0 关闭停查。最后一次完整读回确认持续无变化且没有待处置工作后，开放评审进入闲置暂停。本人恢复后立即复读，重启保留期间与原 Task。平台字段见 [Gerrit SSH query](https://gerrit-review.googlesource.com/Documentation/cmd-query.html) 和 [Gerrit JSON 字段](https://gerrit-review.googlesource.com/Documentation/json.html)。

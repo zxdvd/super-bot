@@ -87,20 +87,27 @@ export async function glabGitLab(
         'XDG_CONFIG_HOME',
         'GLAB_CONFIG_DIR',
         'SYSTEMROOT',
+        'DBUS_SESSION_BUS_ADDRESS',
+        'XDG_RUNTIME_DIR',
       ].includes(key),
     ),
   );
   try {
-    const { stdout } = await exec('glab', ['config', 'get', 'token', '--host', hostname], {
-      cwd: '/',
-      env,
-      signal,
-      timeout: 4000,
-      maxBuffer: 8192,
-      killSignal: 'SIGKILL',
-    });
-    const token = stdout.trim();
-    if (/^[A-Za-z0-9_.~-]{12,512}$/.test(token)) return gitLabHttp(origin, token);
+    const getToken = async (flags: string[]) => {
+      const { stdout } = await exec('glab', ['config', 'get', 'token', ...flags], {
+        cwd: '/',
+        env,
+        signal,
+        timeout: 4000,
+        maxBuffer: 8192,
+        killSignal: 'SIGKILL',
+      });
+      return stdout.trim();
+    };
+    const token = await getToken(['--host', hostname]);
+    // glab can return a top-level token when the requested host has no login.
+    if (/^[A-Za-z0-9_.~-]{12,512}$/.test(token) && token !== (await getToken([])))
+      return gitLabHttp(origin, token);
   } catch {
     /* A missing executable or matching login is an unavailable capability. */
   }
@@ -110,19 +117,24 @@ export async function gitLabReader(
   origin: string,
   configuredOrigin: string | undefined,
   signal: AbortSignal,
+  anonymous?: GitLabRequest,
 ) {
-  const http =
-    gitLabObservationOrigin(configuredOrigin) === origin
-      ? gitLabHttp(origin, process.env.SUPER_BOT_GITLAB_READ_TOKEN)
-      : undefined;
+  const bound = gitLabObservationOrigin(configuredOrigin) === origin;
+  const token = bound ? process.env.SUPER_BOT_GITLAB_READ_TOKEN : undefined;
+  const denied = (reply: GitLabReply) => [401, 403, 404].includes(reply.code);
+  const http = bound && (token || !anonymous) ? gitLabHttp(origin, token) : undefined;
   let login: Promise<GitLabRequest | undefined> | undefined;
   // The configured token may have lost access. The second route is read-only
   // even when the already logged-in local user can also play jobs.
   return async (path: string, readSignal: AbortSignal): Promise<GitLabReply> => {
     const primary = await http?.(path, readSignal);
-    if (primary && ![401, 403, 404].includes(primary.code)) return primary;
+    if (primary && !denied(primary)) return primary;
     if (signal.aborted || readSignal.aborted) return { code: 0 };
     const cli = await (login ??= glabGitLab(origin, readSignal));
-    return cli ? cli(path, readSignal) : (primary ?? { code: -1 });
+    const result = cli ? await cli(path, readSignal) : primary;
+    if (!anonymous || (result && !denied(result))) return result ?? { code: -1 };
+    if (signal.aborted || readSignal.aborted) return { code: 0 };
+    const publicResult = await anonymous(path, readSignal);
+    return publicResult.code === 200 ? publicResult : (result ?? publicResult);
   };
 }

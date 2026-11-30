@@ -562,3 +562,28 @@ test('v17 Gerrit feedback keeps its reader and pending identities after migratio
     'ssh',
   );
 });
+
+test('a one-minute legacy ledger adopts the five-minute default while an explicit minute survives restart', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'review-default-'));
+  const file = join(dir, 'ledger');
+  let store = new Store(file, undefined, { reviewPollSeconds: 60 });
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const owner = bot(store, 'legacy-default');
+  const id = create(store, owner, 'watch', mr);
+  const start = Date.now();
+  const empty = { state: 'open' as const, head, facts: {} };
+  const due = () => store.reviewWatches.due(Number.MAX_SAFE_INTEGER).find((d) => d.taskId === id)!;
+  store.reviewWatches.observe(due(), empty, start);
+  assert.equal(store.get('review-poll-seconds'), null);
+  store.close();
+  store = new Store(file, undefined, { reviewPollSeconds: 60 });
+  assert.equal(watch(store, id).nextCheckAt, start + 60_000);
+  store.close();
+  store = new Store(file);
+  assert.equal(watch(store, id).nextCheckAt, start + 300_000);
+  store.reviewWatches.observe(due(), empty, start + 300_000);
+  assert.equal(watch(store, id).nextCheckAt, start + 600_000);
+});

@@ -4,6 +4,7 @@ import { parseReviewUrl, type ReviewSnapshot, type ReviewTarget } from '../revie
 import type { Store } from '../store.ts';
 import { writeTransaction } from './transactions.ts';
 
+export const DEFAULT_REVIEW_POLL_SECONDS = 300;
 export type ReviewPollingPolicy = { reviewPollSeconds?: number; reviewStaleDays?: number };
 const DAY_MS = 86_400_000;
 const TERMINAL = '@terminal';
@@ -70,7 +71,10 @@ export class ReviewWatches {
   private readonly staleAfter: number;
   constructor(
     private store: Store,
-    { reviewPollSeconds = 60, reviewStaleDays = 14 }: ReviewPollingPolicy = {},
+    {
+      reviewPollSeconds = DEFAULT_REVIEW_POLL_SECONDS,
+      reviewStaleDays = 14,
+    }: ReviewPollingPolicy = {},
   ) {
     if (
       !Number.isInteger(reviewPollSeconds) ||
@@ -83,6 +87,7 @@ export class ReviewWatches {
       throw new AppError('review-config', '请核对评审轮询秒数和闲置天数。');
     this.interval = reviewPollSeconds * 1000;
     this.staleAfter = reviewStaleDays * DAY_MS;
+    // Ledgers predating this setting used a fixed one-minute interval.
     const previous = Number(this.store.get('review-poll-seconds') ?? 60);
     if (previous !== reviewPollSeconds)
       writeTransaction(this.db, () => {

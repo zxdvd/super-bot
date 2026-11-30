@@ -566,6 +566,7 @@ try {
       data: roles.web.data,
       base,
       configure,
+      patch,
       launch,
       stop,
       call,
